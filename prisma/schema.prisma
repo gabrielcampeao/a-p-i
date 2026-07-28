@@ -1,0 +1,732 @@
+// SentinelOps data model.
+//
+// Tenancy rule: every table holding customer data carries organization_id, and every
+// index supporting a list query leads with it, so the planner is never tempted into a
+// cross-tenant scan. Users are the one deliberate exception - a person is global and
+// joins an organization through Membership.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Tenancy & identity
+// ---------------------------------------------------------------------------
+
+model Organization {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  slug      String   @unique
+  plan      String   @default("free")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  memberships        Membership[]
+  services           Service[]
+  teams              Team[]
+  incidents          Incident[]
+  alerts             Alert[]
+  escalationPolicies EscalationPolicy[]
+  runbooks           Runbook[]
+  postmortems        Postmortem[]
+  webhooks           Webhook[]
+  apiKeys            ApiKey[]
+  auditLogs          AuditLog[]
+  idempotencyKeys    IdempotencyKey[]
+  outboxEvents       OutboxEvent[]
+  failedJobs         FailedJob[]
+
+  @@map("organizations")
+}
+
+model User {
+  id              String    @id @default(uuid()) @db.Uuid
+  email           String    @unique
+  passwordHash    String    @map("password_hash")
+  name            String
+  emailVerifiedAt DateTime? @map("email_verified_at")
+  // Bumped on password change and global logout. Any access token minted before this
+  // instant is rejected, which gives us revocation without a token blocklist.
+  tokensValidFrom DateTime  @default(now()) @map("tokens_valid_from")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  memberships         Membership[]
+  sessions            Session[]
+  passwordResetTokens PasswordResetToken[]
+  verificationTokens  EmailVerificationToken[]
+  teamMemberships     TeamMember[]
+  reportedIncidents   Incident[]              @relation("IncidentReporter")
+  assignedIncidents   Incident[]              @relation("IncidentAssignee")
+  incidentResponders  IncidentResponder[]
+  escalationTargets   EscalationTarget[]
+  postmortems         Postmortem[]
+  runbookVersions     RunbookVersion[]
+  apiKeys             ApiKey[]
+
+  @@map("users")
+}
+
+enum Role {
+  OWNER
+  ADMIN
+  RESPONDER
+  VIEWER
+}
+
+model Membership {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  role           Role
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, userId])
+  @@index([userId])
+  @@map("memberships")
+}
+
+/// One refresh token equals one row. Rotation creates a child row in the same family;
+/// presenting a token whose row is already rotated means the token leaked, so the whole
+/// family is burned. See docs/SECURITY.md.
+model Session {
+  id              String    @id @default(uuid()) @db.Uuid
+  userId          String    @map("user_id") @db.Uuid
+  family          String    @db.Uuid
+  tokenHash       String    @unique @map("token_hash")
+  parentSessionId String?   @map("parent_session_id") @db.Uuid
+  userAgent       String?   @map("user_agent")
+  ipAddress       String?   @map("ip_address")
+  expiresAt       DateTime  @map("expires_at")
+  rotatedAt       DateTime? @map("rotated_at")
+  revokedAt       DateTime? @map("revoked_at")
+  revokedReason   String?   @map("revoked_reason")
+  lastUsedAt      DateTime? @map("last_used_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([family])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at")
+  usedAt    DateTime? @map("used_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("password_reset_tokens")
+}
+
+model EmailVerificationToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at")
+  usedAt    DateTime? @map("used_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("email_verification_tokens")
+}
+
+// ---------------------------------------------------------------------------
+// Catalogue
+// ---------------------------------------------------------------------------
+
+enum ServiceTier {
+  TIER1
+  TIER2
+  TIER3
+}
+
+enum ServiceStatus {
+  OPERATIONAL
+  DEGRADED
+  PARTIAL_OUTAGE
+  MAJOR_OUTAGE
+  MAINTENANCE
+}
+
+model Service {
+  id                 String        @id @default(uuid()) @db.Uuid
+  organizationId     String        @map("organization_id") @db.Uuid
+  key                String
+  name               String
+  description        String?
+  tier               ServiceTier   @default(TIER3)
+  status             ServiceStatus @default(OPERATIONAL)
+  ownerTeamId        String?       @map("owner_team_id") @db.Uuid
+  escalationPolicyId String?       @map("escalation_policy_id") @db.Uuid
+  archivedAt         DateTime?     @map("archived_at")
+  createdAt          DateTime      @default(now()) @map("created_at")
+  updatedAt          DateTime      @updatedAt @map("updated_at")
+
+  organization     Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ownerTeam        Team?             @relation(fields: [ownerTeamId], references: [id], onDelete: SetNull)
+  escalationPolicy EscalationPolicy? @relation(fields: [escalationPolicyId], references: [id], onDelete: SetNull)
+  incidents        Incident[]
+  alerts           Alert[]
+
+  @@unique([organizationId, key])
+  @@index([organizationId, createdAt, id])
+  @@map("services")
+}
+
+model Team {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  key            String
+  name           String
+  description    String?
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  organization      Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  members           TeamMember[]
+  ownedServices     Service[]
+  escalationTargets EscalationTarget[]
+  runbooks          Runbook[]
+
+  @@unique([organizationId, key])
+  @@index([organizationId, createdAt, id])
+  @@map("teams")
+}
+
+model TeamMember {
+  id        String   @id @default(uuid()) @db.Uuid
+  teamId    String   @map("team_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  team Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([teamId, userId])
+  @@index([userId])
+  @@map("team_members")
+}
+
+// ---------------------------------------------------------------------------
+// Escalation
+// ---------------------------------------------------------------------------
+
+model EscalationPolicy {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @map("organization_id") @db.Uuid
+  name           String
+  description    String?
+  /// How many extra times the ladder is walked after the last level fires.
+  repeatCount    Int      @default(0) @map("repeat_count")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  organization Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  levels       EscalationLevel[]
+  services     Service[]
+  incidents    Incident[]
+
+  @@unique([organizationId, name])
+  @@index([organizationId, createdAt, id])
+  @@map("escalation_policies")
+}
+
+model EscalationLevel {
+  id           String @id @default(uuid()) @db.Uuid
+  policyId     String @map("policy_id") @db.Uuid
+  /// 1-based rung of the ladder.
+  position     Int
+  delayMinutes Int    @map("delay_minutes")
+
+  policy  EscalationPolicy   @relation(fields: [policyId], references: [id], onDelete: Cascade)
+  targets EscalationTarget[]
+
+  @@unique([policyId, position])
+  @@map("escalation_levels")
+}
+
+enum EscalationTargetType {
+  TEAM
+  USER
+}
+
+model EscalationTarget {
+  id      String               @id @default(uuid()) @db.Uuid
+  levelId String               @map("level_id") @db.Uuid
+  type    EscalationTargetType
+  teamId  String?              @map("team_id") @db.Uuid
+  userId  String?              @map("user_id") @db.Uuid
+
+  level EscalationLevel @relation(fields: [levelId], references: [id], onDelete: Cascade)
+  team  Team?           @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  user  User?           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([levelId])
+  @@map("escalation_targets")
+}
+
+// ---------------------------------------------------------------------------
+// Incidents
+// ---------------------------------------------------------------------------
+
+enum IncidentSeverity {
+  SEV1
+  SEV2
+  SEV3
+  SEV4
+}
+
+enum IncidentStatus {
+  TRIGGERED
+  INVESTIGATING
+  IDENTIFIED
+  MITIGATING
+  RESOLVED
+  CLOSED
+}
+
+model Incident {
+  id             String           @id @default(uuid()) @db.Uuid
+  organizationId String           @map("organization_id") @db.Uuid
+  /// Human-facing sequence, unique per tenant (rendered as INC-42).
+  number         Int
+  title          String
+  description    String?
+  severity       IncidentSeverity
+  status         IncidentStatus   @default(TRIGGERED)
+  serviceId      String           @map("service_id") @db.Uuid
+  reporterId     String?          @map("reporter_id") @db.Uuid
+  assigneeId     String?          @map("assignee_id") @db.Uuid
+
+  escalationPolicyId String? @map("escalation_policy_id") @db.Uuid
+  /// Highest rung reached so far; 0 means the ladder has not been walked yet.
+  escalationLevel    Int     @default(0) @map("escalation_level")
+  escalationRound    Int     @default(0) @map("escalation_round")
+
+  /// Alert fingerprint this incident is currently absorbing. Cleared on resolve, so the
+  /// partial uniqueness we want - one open incident per fingerprint - falls out of a
+  /// plain UNIQUE index, because NULLs do not collide in Postgres.
+  activeDedupKey String? @map("active_dedup_key")
+
+  /// Optimistic concurrency guard; every mutation bumps it via a conditional update.
+  version Int @default(0)
+
+  triggeredAt    DateTime  @default(now()) @map("triggered_at")
+  acknowledgedAt DateTime? @map("acknowledged_at")
+  resolvedAt     DateTime? @map("resolved_at")
+  closedAt       DateTime? @map("closed_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  organization     Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  service          Service                 @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+  reporter         User?                   @relation("IncidentReporter", fields: [reporterId], references: [id], onDelete: SetNull)
+  assignee         User?                   @relation("IncidentAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  escalationPolicy EscalationPolicy?       @relation(fields: [escalationPolicyId], references: [id], onDelete: SetNull)
+  responders       IncidentResponder[]
+  timeline         IncidentTimelineEvent[]
+  alerts           Alert[]
+  postmortem       Postmortem?
+
+  @@unique([organizationId, number])
+  @@unique([organizationId, activeDedupKey])
+  @@index([organizationId, createdAt, id])
+  @@index([organizationId, status, severity, createdAt])
+  @@index([organizationId, serviceId, createdAt])
+  @@index([organizationId, assigneeId, createdAt])
+  @@map("incidents")
+}
+
+model IncidentResponder {
+  id         String   @id @default(uuid()) @db.Uuid
+  incidentId String   @map("incident_id") @db.Uuid
+  userId     String   @map("user_id") @db.Uuid
+  role       String   @default("responder")
+  addedAt    DateTime @default(now()) @map("added_at")
+
+  incident Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([incidentId, userId])
+  @@index([userId])
+  @@map("incident_responders")
+}
+
+enum TimelineEventType {
+  CREATED
+  STATUS_CHANGED
+  SEVERITY_CHANGED
+  ACKNOWLEDGED
+  ASSIGNED
+  RESPONDER_ADDED
+  RESPONDER_REMOVED
+  NOTE_ADDED
+  ESCALATED
+  ALERT_LINKED
+  RESOLVED
+  CLOSED
+}
+
+enum ActorType {
+  USER
+  API_KEY
+  SYSTEM
+}
+
+model IncidentTimelineEvent {
+  id         String            @id @default(uuid()) @db.Uuid
+  incidentId String            @map("incident_id") @db.Uuid
+  type       TimelineEventType
+  actorType  ActorType         @default(SYSTEM) @map("actor_type")
+  actorId    String?           @map("actor_id") @db.Uuid
+  actorLabel String?           @map("actor_label")
+  message    String
+  metadata   Json              @default("{}")
+  createdAt  DateTime          @default(now()) @map("created_at")
+
+  incident Incident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+
+  @@index([incidentId, createdAt, id])
+  @@map("incident_timeline_events")
+}
+
+// ---------------------------------------------------------------------------
+// Alerts
+// ---------------------------------------------------------------------------
+
+enum AlertStatus {
+  OPEN
+  DEDUPED
+  RESOLVED
+}
+
+model Alert {
+  id             String           @id @default(uuid()) @db.Uuid
+  organizationId String           @map("organization_id") @db.Uuid
+  source         String
+  /// Identifier in the monitoring system. Unique per (org, source) so a retried
+  /// delivery from Prometheus or Datadog cannot be ingested twice.
+  externalId     String?          @map("external_id")
+  fingerprint    String
+  severity       IncidentSeverity
+  title          String
+  description    String?
+  labels         Json             @default("{}")
+  status         AlertStatus      @default(OPEN)
+  serviceId      String           @map("service_id") @db.Uuid
+  incidentId     String?          @map("incident_id") @db.Uuid
+  receivedAt     DateTime         @default(now()) @map("received_at")
+  resolvedAt     DateTime?        @map("resolved_at")
+  createdAt      DateTime         @default(now()) @map("created_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  service      Service      @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+  incident     Incident?    @relation(fields: [incidentId], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, source, externalId])
+  @@index([organizationId, receivedAt, id])
+  @@index([organizationId, fingerprint, receivedAt])
+  @@index([incidentId])
+  @@map("alerts")
+}
+
+// ---------------------------------------------------------------------------
+// Runbooks & postmortems
+// ---------------------------------------------------------------------------
+
+enum RunbookStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+model Runbook {
+  id             String        @id @default(uuid()) @db.Uuid
+  organizationId String        @map("organization_id") @db.Uuid
+  name           String
+  description    String?
+  ownerTeamId    String?       @map("owner_team_id") @db.Uuid
+  status         RunbookStatus @default(DRAFT)
+  /// Denormalised pointer to the highest published version, for cheap list rendering.
+  publishedVersion Int?        @map("published_version")
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+
+  organization Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  ownerTeam    Team?            @relation(fields: [ownerTeamId], references: [id], onDelete: SetNull)
+  versions     RunbookVersion[]
+
+  @@unique([organizationId, name])
+  @@index([organizationId, createdAt, id])
+  @@map("runbooks")
+}
+
+model RunbookVersion {
+  id          String        @id @default(uuid()) @db.Uuid
+  runbookId   String        @map("runbook_id") @db.Uuid
+  version     Int
+  /// Ordered list of { title, description?, command? } objects.
+  steps       Json
+  changelog   String?
+  status      RunbookStatus @default(DRAFT)
+  publishedAt DateTime?     @map("published_at")
+  createdById String?       @map("created_by_id") @db.Uuid
+  createdAt   DateTime      @default(now()) @map("created_at")
+  updatedAt   DateTime      @updatedAt @map("updated_at")
+
+  runbook   Runbook @relation(fields: [runbookId], references: [id], onDelete: Cascade)
+  createdBy User?   @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@unique([runbookId, version])
+  @@index([runbookId, createdAt])
+  @@map("runbook_versions")
+}
+
+enum PostmortemStatus {
+  DRAFT
+  PUBLISHED
+}
+
+model Postmortem {
+  id             String           @id @default(uuid()) @db.Uuid
+  organizationId String           @map("organization_id") @db.Uuid
+  incidentId     String           @unique @map("incident_id") @db.Uuid
+  title          String
+  summary        String
+  impact         String?
+  rootCause      String?          @map("root_cause")
+  resolution     String?
+  /// [{ description, owner?, dueAt?, status }]
+  actionItems    Json             @default("[]") @map("action_items")
+  status         PostmortemStatus @default(DRAFT)
+  authorId       String?          @map("author_id") @db.Uuid
+  publishedAt    DateTime?        @map("published_at")
+  createdAt      DateTime         @default(now()) @map("created_at")
+  updatedAt      DateTime         @updatedAt @map("updated_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  incident     Incident     @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+  author       User?        @relation(fields: [authorId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt, id])
+  @@map("postmortems")
+}
+
+// ---------------------------------------------------------------------------
+// Integrations
+// ---------------------------------------------------------------------------
+
+enum WebhookStatus {
+  ACTIVE
+  PAUSED
+  DISABLED
+}
+
+model Webhook {
+  id             String        @id @default(uuid()) @db.Uuid
+  organizationId String        @map("organization_id") @db.Uuid
+  url            String
+  description    String?
+  /// HMAC-SHA256 signing key, encrypted at rest with AES-256-GCM. Never serialised.
+  secretCipher   String        @map("secret_cipher")
+  events         String[]
+  status         WebhookStatus @default(ACTIVE)
+  /// Consecutive delivery failures; the dispatcher disables an endpoint that stays dead.
+  failureCount   Int           @default(0) @map("failure_count")
+  lastSuccessAt  DateTime?     @map("last_success_at")
+  lastFailureAt  DateTime?     @map("last_failure_at")
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+
+  organization Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  deliveries   WebhookDelivery[]
+
+  @@index([organizationId, createdAt, id])
+  @@map("webhooks")
+}
+
+enum DeliveryStatus {
+  PENDING
+  DELIVERING
+  DELIVERED
+  FAILED
+}
+
+model WebhookDelivery {
+  id             String         @id @default(uuid()) @db.Uuid
+  organizationId String         @map("organization_id") @db.Uuid
+  webhookId      String         @map("webhook_id") @db.Uuid
+  eventId        String         @map("event_id") @db.Uuid
+  eventType      String         @map("event_type")
+  payload        Json
+  status         DeliveryStatus @default(PENDING)
+  attempt        Int            @default(0)
+  responseStatus Int?           @map("response_status")
+  error          String?
+  durationMs     Int?           @map("duration_ms")
+  deliveredAt    DateTime?      @map("delivered_at")
+  createdAt      DateTime       @default(now()) @map("created_at")
+  updatedAt      DateTime       @updatedAt @map("updated_at")
+
+  webhook Webhook @relation(fields: [webhookId], references: [id], onDelete: Cascade)
+
+  /// One delivery row per (endpoint, event) - this is what makes dispatch idempotent.
+  @@unique([webhookId, eventId])
+  @@index([organizationId, createdAt, id])
+  @@index([webhookId, status])
+  @@map("webhook_deliveries")
+}
+
+model ApiKey {
+  id             String    @id @default(uuid()) @db.Uuid
+  organizationId String    @map("organization_id") @db.Uuid
+  name           String
+  /// Public, non-secret identifier used to find the row in O(1), so authentication
+  /// never has to compare a candidate against every key in the table.
+  prefix         String    @unique
+  /// SHA-256 of the full key. The raw key is returned exactly once, at creation.
+  keyHash        String    @unique @map("key_hash")
+  scopes         String[]
+  createdById    String?   @map("created_by_id") @db.Uuid
+  lastUsedAt     DateTime? @map("last_used_at")
+  expiresAt      DateTime? @map("expires_at")
+  revokedAt      DateTime? @map("revoked_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy    User?        @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt, id])
+  @@map("api_keys")
+}
+
+// ---------------------------------------------------------------------------
+// Platform tables
+// ---------------------------------------------------------------------------
+
+/// Append-only. A Postgres trigger rejects UPDATE and DELETE (see the
+/// audit_log_immutability migration), so tampering fails at the database rather than in
+/// application code that a future refactor could quietly drop.
+model AuditLog {
+  id             String    @id @default(uuid()) @db.Uuid
+  organizationId String    @map("organization_id") @db.Uuid
+  actorType      ActorType @map("actor_type")
+  actorId        String?   @map("actor_id") @db.Uuid
+  actorLabel     String?   @map("actor_label")
+  action         String
+  resourceType   String    @map("resource_type")
+  resourceId     String?   @map("resource_id")
+  metadata       Json      @default("{}")
+  ipAddress      String?   @map("ip_address")
+  userAgent      String?   @map("user_agent")
+  requestId      String?   @map("request_id")
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt, id])
+  @@index([organizationId, action, createdAt])
+  @@index([organizationId, actorId, createdAt])
+  @@map("audit_logs")
+}
+
+enum IdempotencyStatus {
+  IN_PROGRESS
+  COMPLETED
+}
+
+model IdempotencyKey {
+  id             String            @id @default(uuid()) @db.Uuid
+  organizationId String            @map("organization_id") @db.Uuid
+  key            String
+  /// Method and path, so the same key on a different endpoint is a different record.
+  endpoint       String
+  /// SHA-256 of the canonicalised request body. A replay carrying a different body is a
+  /// client bug and must be surfaced, not silently served from cache.
+  requestHash    String            @map("request_hash")
+  status         IdempotencyStatus @default(IN_PROGRESS)
+  responseStatus Int?              @map("response_status")
+  responseBody   Json?             @map("response_body")
+  lockedAt       DateTime          @default(now()) @map("locked_at")
+  completedAt    DateTime?         @map("completed_at")
+  expiresAt      DateTime          @map("expires_at")
+  createdAt      DateTime          @default(now()) @map("created_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, endpoint, key])
+  @@index([expiresAt])
+  @@map("idempotency_keys")
+}
+
+/// Transactional outbox. Domain events are written in the same transaction as the state
+/// change they describe, then relayed to the queue by a poller - so a webhook is never
+/// emitted for a transaction that rolled back, and never lost for one that committed.
+model OutboxEvent {
+  id             String    @id @default(uuid()) @db.Uuid
+  organizationId String    @map("organization_id") @db.Uuid
+  eventType      String    @map("event_type")
+  aggregateType  String    @map("aggregate_type")
+  aggregateId    String    @map("aggregate_id")
+  payload        Json
+  occurredAt     DateTime  @default(now()) @map("occurred_at")
+  publishedAt    DateTime? @map("published_at")
+  attempts       Int       @default(0)
+  lastError      String?   @map("last_error")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([publishedAt, occurredAt])
+  @@index([organizationId, occurredAt])
+  @@map("outbox_events")
+}
+
+enum FailedJobStatus {
+  FAILED
+  RETRIED
+  DISCARDED
+}
+
+/// Dead-letter records for jobs that exhausted their retries. Payloads are stored
+/// redacted, so an operator inspecting the DLQ never sees a secret that happened to
+/// ride along on a job.
+model FailedJob {
+  id             String          @id @default(uuid()) @db.Uuid
+  organizationId String?         @map("organization_id") @db.Uuid
+  queue          String
+  jobId          String          @map("job_id")
+  jobName        String          @map("job_name")
+  attemptsMade   Int             @map("attempts_made")
+  failedReason   String          @map("failed_reason")
+  stacktrace     String?
+  payload        Json            @default("{}")
+  status         FailedJobStatus @default(FAILED)
+  retriedAt      DateTime?       @map("retried_at")
+  retriedById    String?         @map("retried_by_id") @db.Uuid
+  failedAt       DateTime        @default(now()) @map("failed_at")
+
+  organization Organization? @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([queue, jobId])
+  @@index([status, failedAt])
+  @@index([organizationId, failedAt])
+  @@map("failed_jobs")
+}
