@@ -52,10 +52,7 @@ export class AuthenticationGuard implements CanActivate {
     return true;
   }
 
-  private async resolvePrincipal(
-    request: Request,
-    context: ExecutionContext,
-  ): Promise<Principal> {
+  private async resolvePrincipal(request: Request, context: ExecutionContext): Promise<Principal> {
     const apiKeyHeader = this.readApiKey(request);
     if (apiKeyHeader) {
       const allowsApiKey = this.reflector.getAllAndOverride<boolean>(ALLOW_API_KEY_KEY, [
@@ -128,7 +125,10 @@ export class AuthenticationGuard implements CanActivate {
     const record = await this.apiKeys.authenticate(rawKey);
     if (!record) {
       this.metrics.authFailures.inc({ reason: 'api_key_invalid' });
-      throw new UnauthorizedError(ErrorCode.TOKEN_INVALID, 'API key is invalid or has been revoked');
+      throw new UnauthorizedError(
+        ErrorCode.TOKEN_INVALID,
+        'API key is invalid or has been revoked',
+      );
     }
 
     this.apiKeys.touch(record.id);

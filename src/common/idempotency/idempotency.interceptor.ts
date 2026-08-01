@@ -14,12 +14,7 @@ import { AppConfigService } from '../../config/app-config.service';
 import { isUniqueViolation } from '../../database/prisma-errors';
 import type { Principal } from '../../auth/principal';
 import { canonicalJson, sha256 } from '../crypto/crypto.util';
-import {
-  BadRequestError,
-  ConflictError,
-  ErrorCode,
-  UnprocessableError,
-} from '../errors/app-error';
+import { BadRequestError, ConflictError, ErrorCode, UnprocessableError } from '../errors/app-error';
 
 export const IDEMPOTENT_KEY = 'idempotency:enabled';
 export const IDEMPOTENCY_HEADER = 'idempotency-key';
@@ -83,7 +78,11 @@ export class IdempotencyInterceptor implements NestInterceptor {
     const organizationId = request.principal?.organizationId;
     if (!organizationId) return next.handle();
 
-    const endpoint = `${request.method} ${request.route?.path ?? request.path}`;
+    // The route template, not the resolved path: two requests to the same endpoint with
+    // different ids must share one idempotency namespace. Express types `route` as any,
+    // so it is narrowed here rather than trusted.
+    const route = (request.route as { path?: string } | undefined)?.path;
+    const endpoint = `${request.method} ${route ?? request.path}`;
     const requestHash = sha256(canonicalJson(request.body));
 
     return from(this.begin({ organizationId, endpoint, key: rawKey, requestHash })).pipe(
@@ -148,7 +147,9 @@ export class IdempotencyInterceptor implements NestInterceptor {
     if (!existing) return this.begin(input);
 
     if (existing.expiresAt.getTime() <= Date.now()) {
-      await this.prisma.idempotencyKey.delete({ where: { id: existing.id } }).catch(() => undefined);
+      await this.prisma.idempotencyKey
+        .delete({ where: { id: existing.id } })
+        .catch(() => undefined);
       return this.begin(input);
     }
 

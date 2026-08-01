@@ -99,10 +99,7 @@ export interface LifecycleTimestampPatch {
   acknowledgedAt?: Date;
 }
 
-export function timestampsForTransition(
-  to: IncidentStatus,
-  at: Date,
-): LifecycleTimestampPatch {
+export function timestampsForTransition(to: IncidentStatus, at: Date): LifecycleTimestampPatch {
   switch (to) {
     case IncidentStatus.RESOLVED:
       return { resolvedAt: at };

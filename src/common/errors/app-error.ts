@@ -110,12 +110,7 @@ export class ForbiddenError extends AppError {
  */
 export class NotFoundError extends AppError {
   constructor(resource: string, options?: AppErrorOptions) {
-    super(
-      HttpStatus.NOT_FOUND,
-      ErrorCode.RESOURCE_NOT_FOUND,
-      `${resource} not found`,
-      options,
-    );
+    super(HttpStatus.NOT_FOUND, ErrorCode.RESOURCE_NOT_FOUND, `${resource} not found`, options);
   }
 }
 

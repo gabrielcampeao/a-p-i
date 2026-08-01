@@ -9,7 +9,11 @@ import {
 import type { Request, Response } from 'express';
 import { AppError, ErrorCode, type ErrorCodeValue } from '../errors/app-error';
 import { RequestContextStore } from '../context/request-context';
-import { isForeignKeyViolation, isRecordNotFound, isUniqueViolation } from '../../database/prisma-errors';
+import {
+  isForeignKeyViolation,
+  isRecordNotFound,
+  isUniqueViolation,
+} from '../../database/prisma-errors';
 
 export interface ErrorResponseBody {
   statusCode: number;
@@ -25,6 +29,23 @@ interface NormalizedError {
   message: string;
   details?: Record<string, unknown>;
 }
+
+/**
+ * Fallback mapping for HttpExceptions raised by the framework or by third-party code,
+ * which carry a status but none of our error codes. Anything this application throws
+ * deliberately is an AppError and names its own code.
+ */
+const STATUS_ERROR_CODES: Readonly<Record<number, ErrorCodeValue>> = {
+  [HttpStatus.BAD_REQUEST]: ErrorCode.VALIDATION_FAILED,
+  [HttpStatus.UNAUTHORIZED]: ErrorCode.UNAUTHENTICATED,
+  [HttpStatus.FORBIDDEN]: ErrorCode.FORBIDDEN,
+  [HttpStatus.NOT_FOUND]: ErrorCode.RESOURCE_NOT_FOUND,
+  [HttpStatus.CONFLICT]: ErrorCode.RESOURCE_CONFLICT,
+  [HttpStatus.PAYLOAD_TOO_LARGE]: ErrorCode.PAYLOAD_TOO_LARGE,
+  [HttpStatus.UNPROCESSABLE_ENTITY]: ErrorCode.VALIDATION_FAILED,
+  [HttpStatus.TOO_MANY_REQUESTS]: ErrorCode.RATE_LIMIT_EXCEEDED,
+  [HttpStatus.SERVICE_UNAVAILABLE]: ErrorCode.SERVICE_UNAVAILABLE,
+};
 
 /**
  * Single exit point for every error the API produces.
@@ -138,32 +159,13 @@ export class AllExceptionsFilter implements ExceptionFilter {
   }
 
   private codeForStatus(status: number): ErrorCodeValue {
-    switch (status) {
-      case HttpStatus.BAD_REQUEST:
-        return ErrorCode.VALIDATION_FAILED;
-      case HttpStatus.UNAUTHORIZED:
-        return ErrorCode.UNAUTHENTICATED;
-      case HttpStatus.FORBIDDEN:
-        return ErrorCode.FORBIDDEN;
-      case HttpStatus.NOT_FOUND:
-        return ErrorCode.RESOURCE_NOT_FOUND;
-      case HttpStatus.CONFLICT:
-        return ErrorCode.RESOURCE_CONFLICT;
-      case HttpStatus.PAYLOAD_TOO_LARGE:
-        return ErrorCode.PAYLOAD_TOO_LARGE;
-      case HttpStatus.TOO_MANY_REQUESTS:
-        return ErrorCode.RATE_LIMIT_EXCEEDED;
-      case HttpStatus.SERVICE_UNAVAILABLE:
-        return ErrorCode.SERVICE_UNAVAILABLE;
-      default:
-        return ErrorCode.INTERNAL_ERROR;
-    }
+    return STATUS_ERROR_CODES[status] ?? ErrorCode.INTERNAL_ERROR;
   }
 
   private log(exception: unknown, normalized: NormalizedError, request: Request): void {
     const where = `${request.method} ${request.path}`;
 
-    if (normalized.status >= HttpStatus.INTERNAL_SERVER_ERROR) {
+    if (normalized.status >= 500) {
       this.logger.error(
         `${where} -> ${normalized.status} ${normalized.code}`,
         exception instanceof Error ? exception.stack : String(exception),

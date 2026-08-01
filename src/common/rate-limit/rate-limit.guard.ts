@@ -49,7 +49,10 @@ export class RateLimitGuard implements CanActivate {
 
     response.setHeader('RateLimit-Limit', decision.limit);
     response.setHeader('RateLimit-Remaining', decision.remaining);
-    response.setHeader('RateLimit-Reset', Math.ceil((decision.resetAt.getTime() - Date.now()) / 1000));
+    response.setHeader(
+      'RateLimit-Reset',
+      Math.ceil((decision.resetAt.getTime() - Date.now()) / 1000),
+    );
 
     if (decision.allowed) return true;
 

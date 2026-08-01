@@ -1,0 +1,143 @@
+import { Test } from '@nestjs/testing';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import request from 'supertest';
+import { AppModule } from '../../src/app.module';
+import { AppConfigService } from '../../src/config/app-config.service';
+import { configureApp } from '../../src/bootstrap';
+import { PrismaService } from '../../src/database/prisma.service';
+import { RedisService } from '../../src/common/redis/redis.service';
+import { QueueService } from '../../src/jobs/queue.service';
+
+/**
+ * Proves the application wires up and routes correctly without needing Postgres or Redis.
+ *
+ * Routing is asserted over real HTTP rather than by walking the Express router, because
+ * Express 5 nests routers and any introspection of its internals would be testing the
+ * framework instead of this application.
+ *
+ * The interesting assertion is the second one: every domain route answers 401 rather
+ * than 404 for an anonymous caller. That is the deny-by-default guarantee - a controller
+ * added without an auth decorator is protected automatically, and this test fails the
+ * day that stops being true.
+ */
+describe('AppModule', () => {
+  let app: NestExpressApplication;
+
+  beforeAll(async () => {
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(PrismaService)
+      .useValue({ $connect: jest.fn(), $disconnect: jest.fn(), $queryRaw: jest.fn() })
+      .overrideProvider(RedisService)
+      .useValue({ client: {}, createQueueConnection: () => ({ on: jest.fn() }), ping: jest.fn() })
+      .overrideProvider(QueueService)
+      .useValue({
+        queue: jest.fn(),
+        enqueue: jest.fn(),
+        registerRepeatableJobs: jest.fn(),
+        refreshDepthMetrics: jest.fn(),
+      })
+      .compile();
+
+    // The rate limiter deliberately fails open and logs loudly when Redis is
+    // unreachable, which it is here; silencing the logger keeps that expected noise out
+    // of the test output.
+    app = moduleRef.createNestApplication<NestExpressApplication>({ logger: false });
+    // The same configuration main.ts applies, so what is under test is what ships -
+    // URL versioning, body limits and security headers included.
+    configureApp(app, app.get(AppConfigService));
+    await app.init();
+  });
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  const http = () => request(app.getHttpServer());
+
+  it('serves liveness without authentication and without touching a dependency', async () => {
+    const response = await http().get('/health/live').expect(200);
+    expect(response.body).toMatchObject({ status: 'ok' });
+    expect(response.body.uptimeSeconds).toBeGreaterThanOrEqual(0);
+  });
+
+  describe.each([
+    ['get', '/v1/incidents'],
+    ['post', '/v1/incidents'],
+    ['get', '/v1/services'],
+    ['post', '/v1/alerts'],
+    ['get', '/v1/runbooks'],
+    ['get', '/v1/postmortems'],
+    ['get', '/v1/escalation-policies'],
+    ['get', '/v1/teams'],
+    ['get', '/v1/webhooks'],
+    ['get', '/v1/api-keys'],
+    ['get', '/v1/audit-logs'],
+    ['get', '/v1/jobs/failed'],
+    ['get', '/v1/organization'],
+    ['get', '/v1/auth/me'],
+  ] as const)('%s %s', (method, path) => {
+    it('exists and rejects anonymous callers with 401', async () => {
+      const response = await http()[method](path);
+
+      // 404 here would mean the route is not registered; 200 would mean it is not guarded.
+      expect(response.status).toBe(401);
+      expect(response.body).toMatchObject({ statusCode: 401, code: 'UNAUTHENTICATED' });
+    });
+  });
+
+  it('serves the login route anonymously but still validates the body', async () => {
+    const response = await http().post('/v1/auth/login').send({}).expect(400);
+    expect(response.body.code).toBe('VALIDATION_FAILED');
+    expect(response.body.details.issues.length).toBeGreaterThan(0);
+  });
+
+  it('rejects unknown body properties instead of silently dropping them', async () => {
+    // Mass-assignment guard: forbidNonWhitelisted turns an unexpected field into a 400.
+    const response = await http()
+      .post('/v1/auth/login')
+      .send({ email: 'someone@example.com', password: 'a-long-enough-password', role: 'OWNER' })
+      .expect(400);
+
+    expect(response.body.code).toBe('VALIDATION_FAILED');
+    expect(JSON.stringify(response.body.details)).toContain('role');
+  });
+
+  it('returns 404 for an unmatched path, in the standard error shape', async () => {
+    const response = await http().get('/v1/not-a-real-resource').expect(404);
+    expect(response.body).toMatchObject({ statusCode: 404, code: 'RESOURCE_NOT_FOUND' });
+    expect(response.body.requestId).toBeTruthy();
+  });
+
+  it('attaches a request id to every response', async () => {
+    const response = await http().get('/health/live');
+    expect(response.headers['x-request-id']).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+  });
+
+  it('echoes a well-formed client-supplied request id', async () => {
+    const response = await http().get('/health/live').set('x-request-id', 'trace-abc-123456');
+    expect(response.headers['x-request-id']).toBe('trace-abc-123456');
+  });
+
+  it('replaces a malformed client-supplied request id rather than reflecting it', async () => {
+    // Reflecting arbitrary header content into logs and error bodies is a log-injection
+    // hazard, so anything outside the safe pattern is discarded.
+    const response = await http()
+      .get('/health/live')
+      .set('x-request-id', 'bad id with spaces and <script>');
+
+    expect(response.headers['x-request-id']).not.toContain('<script>');
+    expect(response.headers['x-request-id']).toMatch(/^[A-Za-z0-9_-]{8,64}$/);
+  });
+
+  it('sets the security headers helmet is configured for', async () => {
+    const response = await http().get('/health/live');
+    expect(response.headers['x-content-type-options']).toBe('nosniff');
+    expect(response.headers['content-security-policy']).toContain("default-src 'none'");
+    expect(response.headers['x-powered-by']).toBeUndefined();
+  });
+
+  it('exposes Prometheus metrics', async () => {
+    const response = await http().get('/metrics').expect(200);
+    expect(response.text).toContain('sentinelops_http_requests_total');
+  });
+});

@@ -12,7 +12,7 @@ const bool = (fallback: boolean) =>
   z.preprocess((value) => {
     if (value === undefined || value === '') return fallback;
     if (typeof value === 'boolean') return value;
-    return String(value).toLowerCase() === 'true';
+    return typeof value === 'string' && value.toLowerCase() === 'true';
   }, z.boolean());
 
 const urlWithScheme = (label: string, scheme: string) =>

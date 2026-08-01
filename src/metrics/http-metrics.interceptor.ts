@@ -51,8 +51,9 @@ export class HttpMetricsInterceptor implements NestInterceptor {
   }
 
   private routeTemplate(request: Request): string {
-    const route = (request as Request & { route?: { path?: string } }).route?.path;
-    if (route) return `${request.baseUrl ?? ''}${route}`;
+    // Express types `route` as any, so narrow it before it becomes a metrics label.
+    const route = (request.route as { path?: string } | undefined)?.path;
+    if (route) return `${request.baseUrl}${route}`;
     // No matched route means a 404; bucketing them together avoids unbounded labels
     // from scanners probing random paths.
     return 'unmatched';

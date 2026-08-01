@@ -29,7 +29,8 @@
     "noUnusedParameters": true,
     "exactOptionalPropertyTypes": false,
     "forceConsistentCasingInFileNames": true,
-    "resolveJsonModule": true
+    "resolveJsonModule": true,
+    "isolatedModules": true
   },
   "include": ["src/**/*", "test/**/*", "prisma/**/*", "scripts/**/*"],
   "exclude": ["node_modules", "dist", "coverage"]

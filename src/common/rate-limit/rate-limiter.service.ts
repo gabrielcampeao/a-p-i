@@ -102,7 +102,7 @@ export class RateLimiterService {
 
     // EVALSHA avoids shipping the script body on every call; the NOSCRIPT fallback covers
     // a Redis that was restarted or had its script cache flushed.
-    this.scriptSha ??= await this.redis.client.script('LOAD', SLIDING_WINDOW_SCRIPT) as string;
+    this.scriptSha ??= (await this.redis.client.script('LOAD', SLIDING_WINDOW_SCRIPT)) as string;
 
     try {
       return (await this.redis.client.evalsha(this.scriptSha, 1, key, ...args)) as [

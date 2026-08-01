@@ -79,7 +79,8 @@ function expandIpv6(address: string): string[] {
 
   if (!zoneless.includes('::')) return zoneless.split(':');
 
-  const fill = new Array(Math.max(0, 8 - headGroups.length - tailGroups.length)).fill('0');
+  const missing = Math.max(0, 8 - headGroups.length - tailGroups.length);
+  const fill = Array.from({ length: missing }, () => '0');
   return [...headGroups, ...fill, ...tailGroups];
 }
 

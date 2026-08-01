@@ -1,0 +1,181 @@
+import { Injectable } from '@nestjs/common';
+import { ActorType, DeliveryStatus, IncidentStatus, TimelineEventType } from '@prisma/client';
+import type { Job } from 'bullmq';
+import { PrismaService } from '../../database/prisma.service';
+import { RedisService } from '../../common/redis/redis.service';
+import { AppConfigService } from '../../config/app-config.service';
+import { MetricsService } from '../../metrics/metrics.service';
+import { AlertsService } from '../../alerts/alerts.service';
+import { PostmortemsService } from '../../postmortems/postmortems.service';
+import { SessionService } from '../../auth/session.service';
+import { DeadLetterService } from '../dead-letter.service';
+import { JobName, QueueName } from '../queue-names';
+import { QueueService } from '../queue.service';
+import { BaseWorker } from './worker-host';
+
+/**
+ * Periodic housekeeping.
+ *
+ * All three sweeps share one queue and one worker because none is latency-sensitive and
+ * they are all cheap; separate queues here would be structure for its own sake.
+ */
+@Injectable()
+export class MaintenanceWorker extends BaseWorker {
+  constructor(
+    redis: RedisService,
+    metrics: MetricsService,
+    deadLetters: DeadLetterService,
+    private readonly prisma: PrismaService,
+    private readonly postmortems: PostmortemsService,
+    private readonly alerts: AlertsService,
+    private readonly sessions: SessionService,
+    private readonly queues: QueueService,
+    private readonly config: AppConfigService,
+  ) {
+    super(QueueName.Maintenance, redis, metrics, deadLetters, 2);
+  }
+
+  protected async process(job: Job): Promise<void> {
+    switch (job.name) {
+      case JobName.DetectStaleIncidents:
+        await this.detectStaleIncidents();
+        return;
+      case JobName.RemindPostmortem:
+        await this.remindPostmortems();
+        return;
+      case JobName.PurgeExpiredRecords:
+        await this.purgeExpiredRecords();
+        return;
+      default:
+        this.logger.warn(`Unknown maintenance job "${job.name}"`);
+    }
+  }
+
+  /**
+   * Flags incidents that nobody has picked up.
+   *
+   * This is the backstop for escalation, not a replacement for it: an incident whose
+   * service has no escalation policy, or whose escalation jobs were lost in a Redis
+   * outage, would otherwise sit unacknowledged and silent.
+   */
+  private async detectStaleIncidents(): Promise<void> {
+    const threshold = new Date(Date.now() - this.config.staleIncidentMinutes * 60_000);
+
+    const stale = await this.prisma.incident.findMany({
+      where: {
+        acknowledgedAt: null,
+        status: { notIn: [IncidentStatus.RESOLVED, IncidentStatus.CLOSED] },
+        triggeredAt: { lt: threshold },
+        // One notice per incident: the presence of the marker event is the idempotency
+        // key, so the sweep can run every minute without repeating itself.
+        timeline: { none: { type: TimelineEventType.NOTE_ADDED, actorLabel: 'stale-detector' } },
+      },
+      select: { id: true, organizationId: true, number: true, assigneeId: true, triggeredAt: true },
+      take: 200,
+    });
+
+    for (const incident of stale) {
+      const minutes = Math.round((Date.now() - incident.triggeredAt.getTime()) / 60_000);
+
+      await this.prisma.incidentTimelineEvent.create({
+        data: {
+          incidentId: incident.id,
+          type: TimelineEventType.NOTE_ADDED,
+          actorType: ActorType.SYSTEM,
+          actorLabel: 'stale-detector',
+          message: `Still unacknowledged after ${minutes} minutes`,
+          metadata: { minutesUnacknowledged: minutes },
+        },
+      });
+
+      if (incident.assigneeId) {
+        await this.queues.enqueue(
+          QueueName.Notifications,
+          JobName.DeliverNotification,
+          {
+            organizationId: incident.organizationId,
+            userId: incident.assigneeId,
+            incidentId: incident.id,
+            reason: 'stale_incident',
+          },
+          { jobId: `stale:${incident.id}` },
+        );
+      }
+    }
+
+    if (stale.length > 0) this.logger.log(`Flagged ${stale.length} stale incidents`);
+  }
+
+  private async remindPostmortems(): Promise<void> {
+    const threshold = new Date(Date.now() - this.config.postmortemReminderHours * 3_600_000);
+    const pending = await this.postmortems.findIncidentsNeedingPostmortem(threshold);
+
+    for (const incident of pending) {
+      if (!incident.assigneeId) continue;
+
+      await this.queues.enqueue(
+        QueueName.Notifications,
+        JobName.DeliverNotification,
+        {
+          organizationId: incident.organizationId,
+          userId: incident.assigneeId,
+          incidentId: incident.id,
+          reason: 'postmortem_reminder',
+        },
+        {
+          // One reminder per incident per day, rather than one every fifteen minutes.
+          jobId: `postmortem:${incident.id}:${new Date().toISOString().slice(0, 10)}`,
+        },
+      );
+    }
+
+    if (pending.length > 0) this.logger.log(`Sent ${pending.length} postmortem reminders`);
+  }
+
+  /**
+   * Deletes records whose usefulness has expired and re-queues deliveries that were lost
+   * between the outbox committing and the enqueue succeeding.
+   */
+  private async purgeExpiredRecords(): Promise<void> {
+    const now = new Date();
+
+    const idempotency = await this.prisma.idempotencyKey.deleteMany({
+      where: { expiresAt: { lt: now } },
+    });
+
+    const sessions = await this.sessions.purgeExpired(now);
+
+    const resets = await this.prisma.passwordResetToken.deleteMany({
+      where: { expiresAt: { lt: new Date(now.getTime() - 24 * 3_600_000) } },
+    });
+
+    const alerts = await this.alerts.markResolvedForClosedIncidents(
+      new Date(now.getTime() - 7 * 24 * 3_600_000),
+    );
+
+    // Deliveries stuck in PENDING for over five minutes were orphaned - most likely the
+    // relay committed and then the process died before enqueueing.
+    const orphaned = await this.prisma.webhookDelivery.findMany({
+      where: {
+        status: { in: [DeliveryStatus.PENDING, DeliveryStatus.DELIVERING] },
+        updatedAt: { lt: new Date(now.getTime() - 5 * 60_000) },
+      },
+      select: { id: true },
+      take: 200,
+    });
+
+    for (const delivery of orphaned) {
+      await this.queues.enqueue(
+        QueueName.WebhookDelivery,
+        JobName.DeliverWebhook,
+        { deliveryId: delivery.id },
+        { jobId: `requeue:${delivery.id}:${Date.now()}` },
+      );
+    }
+
+    this.logger.log(
+      `Purge complete: ${idempotency.count} idempotency keys, ${sessions} sessions, ` +
+        `${resets.count} reset tokens, ${alerts} alerts closed, ${orphaned.length} deliveries requeued`,
+    );
+  }
+}

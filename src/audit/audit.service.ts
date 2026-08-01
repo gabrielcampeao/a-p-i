@@ -54,6 +54,11 @@ export class AuditService {
    * missing row. The failure is logged at error level so the gap is visible.
    */
   async record(entry: AuditEntry): Promise<void> {
+    // A few auth paths run before any tenant is known - a failed login for an account
+    // with no membership, for instance. There is no tenant to attribute the row to, and
+    // inventing one would corrupt another organization's trail.
+    if (!entry.organizationId) return;
+
     try {
       await this.prisma.auditLog.create({ data: this.toRow(entry) });
     } catch (error) {

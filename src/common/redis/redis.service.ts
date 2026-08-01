@@ -43,10 +43,11 @@ export class RedisService implements OnModuleDestroy {
       ...overrides,
     });
 
-    connection.on('error', (error: Error) => {
+    connection.on('error', (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
       // ioredis emits on every reconnect attempt; logging at warn keeps a flapping
       // Redis from burying real errors, while still leaving a trail.
-      this.logger.warn(`Redis connection "${label}" error: ${error.message}`);
+      this.logger.warn(`Redis connection "${label}" error: ${message}`);
     });
 
     this.connections.push(connection);
@@ -54,7 +55,7 @@ export class RedisService implements OnModuleDestroy {
   }
 
   async ping(): Promise<void> {
-    const reply = await this.client.ping();
+    const reply: string = await this.client.ping();
     if (reply !== 'PONG') throw new Error(`Unexpected Redis PING reply: ${reply}`);
   }
 

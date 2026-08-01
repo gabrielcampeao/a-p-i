@@ -6,13 +6,18 @@ import { generateToken, safeEqual, sha256 } from '../common/crypto/crypto.util';
 import { BadRequestError, ErrorCode, NotFoundError } from '../common/errors/app-error';
 import { isApiKeyScope } from '../auth/rbac/permissions';
 
-export interface CreatedApiKey {
+export interface PublicApiKey {
   id: string;
   name: string;
   prefix: string;
   scopes: string[];
   expiresAt: Date | null;
+  revokedAt: Date | null;
+  lastUsedAt: Date | null;
   createdAt: Date;
+}
+
+export interface CreatedApiKey extends PublicApiKey {
   /** Returned exactly once. Nothing in the system can recover it afterwards. */
   key: string;
 }
@@ -71,7 +76,7 @@ export class ApiKeysService {
     return { ...this.toPublic(record), key };
   }
 
-  async list(organizationId: string) {
+  async list(organizationId: string): Promise<PublicApiKey[]> {
     const keys = await this.prisma.apiKey.findMany({
       where: { organizationId },
       orderBy: { createdAt: 'desc' },
@@ -121,7 +126,7 @@ export class ApiKeysService {
       .catch(() => undefined);
   }
 
-  private toPublic(key: ApiKey) {
+  private toPublic(key: ApiKey): PublicApiKey {
     return {
       id: key.id,
       name: key.name,

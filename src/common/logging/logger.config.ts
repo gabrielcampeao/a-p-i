@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Params } from 'nestjs-pino';
 import type { AppConfigService } from '../../config/app-config.service';
 import { RequestContextStore } from '../context/request-context';
@@ -47,9 +48,9 @@ export function buildLoggerParams(config: AppConfigService): Params {
       level: config.logLevel,
       // Reuse the id the middleware already put on the response, so a log line, the
       // x-request-id header and the error body all agree.
-      genReqId: (req, res) => {
+      genReqId: (_req, res) => {
         const existing = res.getHeader(REQUEST_ID_HEADER);
-        return typeof existing === 'string' ? existing : String(req.id ?? '');
+        return typeof existing === 'string' ? existing : randomUUID();
       },
       redact: { paths: [...REDACTED_PATHS], censor: '[redacted]' },
       autoLogging: {

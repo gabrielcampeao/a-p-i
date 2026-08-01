@@ -136,7 +136,9 @@ export class AppConfigService {
     return this.get('LOG_LEVEL');
   }
   get logPretty(): boolean {
-    return this.get('LOG_PRETTY') && !this.isProduction;
+    // Never in production (log collectors want JSON) and never under test, where the
+    // pino-pretty worker thread cannot be resolved from inside a Jest sandbox.
+    return this.get('LOG_PRETTY') && !this.isProduction && !this.isTest;
   }
   get metricsEnabled(): boolean {
     return this.get('METRICS_ENABLED');

@@ -1,4 +1,12 @@
-import { Controller, ForbiddenException, Get, Header, Headers, NotFoundException } from '@nestjs/common';
+import {
+  Controller,
+  ForbiddenException,
+  Get,
+  Header,
+  Headers,
+  NotFoundException,
+  VERSION_NEUTRAL,
+} from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
 import { AppConfigService } from '../config/app-config.service';
 import { Public } from '../auth/decorators/public.decorator';
@@ -10,7 +18,9 @@ import { MetricsService } from './metrics.service';
  * not part of the customer-facing contract, and its output format is not JSON.
  */
 @ApiExcludeController()
-@Controller()
+// Version-neutral: a Prometheus scrape config should not have to be rewritten when the
+// API contract version changes.
+@Controller({ version: VERSION_NEUTRAL })
 export class MetricsController {
   constructor(
     private readonly metrics: MetricsService,

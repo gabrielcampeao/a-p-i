@@ -1,28 +1,36 @@
 import { Injectable } from '@nestjs/common';
-import { Algorithm, hash, verify } from '@node-rs/argon2';
+import { hash, verify } from '@node-rs/argon2';
+
+/**
+ * @node-rs/argon2 declares Algorithm as an ambient const enum, which has no runtime
+ * representation under isolatedModules. The numeric value is part of the library's
+ * published API: 0 = Argon2d, 1 = Argon2i, 2 = Argon2id.
+ */
+const ARGON2ID = 2;
 
 /**
  * Argon2id, the memory-hard construction OWASP recommends for password storage. The
- * parameters follow the OWASP cheat-sheet baseline (19 MiB, 2 iterations, 1 degree of
- * parallelism): enough to make GPU cracking uneconomical without pricing out a small
+ * parameters follow the OWASP cheat-sheet baseline - 19 MiB, 2 iterations, 1 degree of
+ * parallelism - which makes GPU cracking uneconomical without pricing out a small
  * container.
  *
- * @node-rs/argon2 ships prebuilt binaries, so a fresh clone does not need a C toolchain.
+ * @node-rs/argon2 ships prebuilt binaries, so a fresh clone needs no C toolchain.
  */
 const ARGON2_OPTIONS = {
-  algorithm: Algorithm.Argon2id,
+  algorithm: ARGON2ID,
   memoryCost: 19_456,
   timeCost: 2,
   parallelism: 1,
 } as const;
 
 /**
- * A precomputed hash of a value nobody knows. Verifying against it on a nonexistent
- * account burns the same CPU time as a real check, so login timing does not reveal
- * whether an email is registered.
+ * A real Argon2id hash of a throwaway string, verified against when the account does not
+ * exist. It has to be a genuine hash rather than a placeholder: a malformed one would
+ * make verify() fail instantly, which is precisely the timing difference this exists to
+ * remove. Covered by a unit test that asserts it still parses.
  */
 const DUMMY_HASH =
-  '$argon2id$v=19$m=19456,t=2,p=1$c2VudGluZWxvcHNkdW1teXNhbHQ$0lE5cFmxV8Tt4GYHb8OKTCnFrJ7hiJmLDfAZIvSHQ8A';
+  '$argon2id$v=19$m=19456,t=2,p=1$MYx5gR24ghWD19lT10pSHA$hsgAKIefgBd8brtOWYAgQWBUHj3L+RUbaybrur1W8wg';
 
 @Injectable()
 export class PasswordService {
@@ -40,7 +48,10 @@ export class PasswordService {
     }
   }
 
-  /** Call on the "user does not exist" path to equalise response time. */
+  /**
+   * Call on the "user does not exist" path to equalise response time. Without it, login
+   * latency alone tells an attacker which email addresses are registered.
+   */
   async burnTime(plaintext: string): Promise<void> {
     await this.verify(DUMMY_HASH, plaintext);
   }

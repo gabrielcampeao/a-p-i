@@ -43,7 +43,15 @@ const CIPHER_VERSION = 'v1';
  * any one of them becoming a decryption oracle for the others.
  */
 function deriveKey(masterSecret: string, purpose: string): Buffer {
-  return Buffer.from(hkdfSync('sha256', Buffer.from(masterSecret, 'utf8'), Buffer.alloc(0), Buffer.from(purpose, 'utf8'), 32));
+  return Buffer.from(
+    hkdfSync(
+      'sha256',
+      Buffer.from(masterSecret, 'utf8'),
+      Buffer.alloc(0),
+      Buffer.from(purpose, 'utf8'),
+      32,
+    ),
+  );
 }
 
 /**
@@ -65,11 +73,7 @@ export function encryptSecret(plaintext: string, masterSecret: string, purpose: 
   ].join('.');
 }
 
-export function decryptSecret(
-  serialized: string,
-  masterSecret: string,
-  purpose: string,
-): string {
+export function decryptSecret(serialized: string, masterSecret: string, purpose: string): string {
   const [version, iv, tag, ciphertext] = serialized.split('.');
   if (version !== CIPHER_VERSION || !iv || !tag || !ciphertext) {
     throw new Error('Malformed encrypted value');

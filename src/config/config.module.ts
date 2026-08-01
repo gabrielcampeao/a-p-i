@@ -9,9 +9,10 @@ import { validateEnv } from './env.validation';
     ConfigModule.forRoot({
       isGlobal: true,
       cache: true,
-      // .env is a developer convenience only; in containers the values arrive as real
-      // environment variables and this file simply will not exist.
-      envFilePath: ['.env'],
+      // A developer convenience only; in containers the values arrive as real environment
+      // variables and these files simply will not exist. Real environment variables always
+      // win, so a test run is never affected by whatever is in a local .env.
+      envFilePath: ['.env.test', '.env'],
       validate: validateEnv,
     }),
   ],
