@@ -1,0 +1,128 @@
+# Local development stack: `docker compose up -d`, then `npm run db:seed`.
+#
+# The api and worker services run the same image with different roles, which is how the
+# application is meant to be deployed - and running it that way locally means a bug in
+# the split is found here rather than in production.
+
+name: sentinelops
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sentinelops
+      POSTGRES_PASSWORD: sentinelops
+      POSTGRES_DB: sentinelops
+      # Local only. Speeds up the test suite considerably by not waiting on fsync; never
+      # do this where the data matters.
+      POSTGRES_INITDB_ARGS: '--data-checksums'
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - log_min_duration_statement=500
+    ports:
+      - '5432:5432'
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U sentinelops -d sentinelops']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - 'yes'
+      # BullMQ breaks in confusing ways if Redis silently evicts job keys under pressure.
+      # noeviction turns that into a loud error instead.
+      - --maxmemory-policy
+      - noeviction
+    ports:
+      - '6379:6379'
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    build:
+      context: .
+      target: runtime
+    command: ['npx', 'prisma', 'migrate', 'deploy']
+    environment:
+      DATABASE_URL: postgresql://sentinelops:sentinelops@postgres:5432/sentinelops?schema=public
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: 'no'
+
+  api:
+    build:
+      context: .
+      target: runtime
+    command: ['node', 'dist/main.js']
+    environment:
+      NODE_ENV: development
+      APP_ROLE: api
+      PORT: 3000
+      DATABASE_URL: postgresql://sentinelops:sentinelops@postgres:5432/sentinelops?schema=public
+      REDIS_URL: redis://redis:6379
+      # Local development values. The application refuses to start in production with
+      # anything that still looks like a placeholder.
+      JWT_SECRET: dev-only-access-token-secret-change-me-0123456789
+      JWT_REFRESH_SECRET: dev-only-refresh-token-secret-change-me-0123456789
+      WEBHOOK_SIGNING_SECRET: dev-only-webhook-signing-secret-change-me-0123456789
+      CORS_ORIGINS: '*'
+      LOG_LEVEL: debug
+      LOG_PRETTY: 'true'
+      SWAGGER_ENABLED: 'true'
+      # So a webhook receiver on the host or in another compose service can be reached.
+      ALLOW_PRIVATE_WEBHOOK_TARGETS: 'true'
+    ports:
+      - '3000:3000'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      target: runtime
+    command: ['node', 'dist/worker.js']
+    environment:
+      NODE_ENV: development
+      APP_ROLE: worker
+      DATABASE_URL: postgresql://sentinelops:sentinelops@postgres:5432/sentinelops?schema=public
+      REDIS_URL: redis://redis:6379
+      JWT_SECRET: dev-only-access-token-secret-change-me-0123456789
+      JWT_REFRESH_SECRET: dev-only-refresh-token-secret-change-me-0123456789
+      WEBHOOK_SIGNING_SECRET: dev-only-webhook-signing-secret-change-me-0123456789
+      LOG_LEVEL: debug
+      LOG_PRETTY: 'true'
+      ALLOW_PRIVATE_WEBHOOK_TARGETS: 'true'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  redis-data:

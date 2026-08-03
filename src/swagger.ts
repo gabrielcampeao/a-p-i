@@ -1,5 +1,5 @@
 import type { INestApplication } from '@nestjs/common';
-import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import { DocumentBuilder, SwaggerModule, type OpenAPIObject } from '@nestjs/swagger';
 import type { NextFunction, Request, Response } from 'express';
 import type { AppConfigService } from './config/app-config.service';
 import { safeEqual } from './common/crypto/crypto.util';
@@ -43,6 +43,33 @@ offset pagination is not.
 \`RateLimit-Reset\`; a 429 adds \`Retry-After\`.
 `;
 
+/**
+ * The document definition, shared by the running application and by the export script so
+ * the committed openapi.json cannot drift from what /docs serves.
+ */
+export function buildOpenApiConfig(): Omit<OpenAPIObject, 'paths'> {
+  return new DocumentBuilder()
+    .setTitle('SentinelOps API')
+    .setDescription(DESCRIPTION)
+    .setVersion('1.0.0')
+    .addBearerAuth({ type: 'http', scheme: 'bearer', bearerFormat: 'JWT' }, 'bearer')
+    .addApiKey({ type: 'apiKey', name: 'X-API-Key', in: 'header' }, 'api-key')
+    .addTag('Authentication', 'Registration, login, token rotation and session management')
+    .addTag('Organization', 'Organization settings and membership')
+    .addTag('Services', 'The catalogue of things that can break')
+    .addTag('Teams', 'Groups of responders')
+    .addTag('Escalation policies', 'Who gets paged, and how long we wait')
+    .addTag('Incidents', 'Incident lifecycle and timeline')
+    .addTag('Alerts', 'Machine-facing ingestion with deduplication')
+    .addTag('Runbooks', 'Versioned operational procedures')
+    .addTag('Postmortems', 'Post-incident reviews')
+    .addTag('Webhooks', 'Signed outbound event delivery')
+    .addTag('API keys', 'Machine credentials')
+    .addTag('Audit', 'Append-only security trail')
+    .addTag('Jobs', 'Dead-letter queue and queue depth')
+    .build();
+}
+
 export function setupSwagger(app: INestApplication, config: AppConfigService): void {
   // Even when enabled in production, the schema is a map of the attack surface. Requiring
   // the metrics token keeps it from being a free reconnaissance document.
@@ -58,29 +85,7 @@ export function setupSwagger(app: INestApplication, config: AppConfigService): v
     });
   }
 
-  const document = SwaggerModule.createDocument(
-    app,
-    new DocumentBuilder()
-      .setTitle('SentinelOps API')
-      .setDescription(DESCRIPTION)
-      .setVersion('1.0.0')
-      .addBearerAuth({ type: 'http', scheme: 'bearer', bearerFormat: 'JWT' }, 'bearer')
-      .addApiKey({ type: 'apiKey', name: 'X-API-Key', in: 'header' }, 'api-key')
-      .addTag('Authentication', 'Registration, login, token rotation and session management')
-      .addTag('Organization', 'Organization settings and membership')
-      .addTag('Services', 'The catalogue of things that can break')
-      .addTag('Teams', 'Groups of responders')
-      .addTag('Escalation policies', 'Who gets paged, and how long we wait')
-      .addTag('Incidents', 'Incident lifecycle and timeline')
-      .addTag('Alerts', 'Machine-facing ingestion with deduplication')
-      .addTag('Runbooks', 'Versioned operational procedures')
-      .addTag('Postmortems', 'Post-incident reviews')
-      .addTag('Webhooks', 'Signed outbound event delivery')
-      .addTag('API keys', 'Machine credentials')
-      .addTag('Audit', 'Append-only security trail')
-      .addTag('Jobs', 'Dead-letter queue and queue depth')
-      .build(),
-  );
+  const document = SwaggerModule.createDocument(app, buildOpenApiConfig());
 
   SwaggerModule.setup('docs', app, document, {
     jsonDocumentUrl: 'docs/openapi.json',

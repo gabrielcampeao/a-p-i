@@ -1,0 +1,179 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # A second push to the same branch makes the first run's result irrelevant.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '24'
+
+jobs:
+  # Static analysis needs no services, so it runs in parallel with the test job and gives
+  # fast feedback on the most common class of mistake.
+  static:
+    name: Lint, typecheck and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - run: npm ci
+
+      # The generated client is a build input: tsc cannot typecheck without it.
+      - run: npx prisma generate
+
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+
+      - name: Verify the OpenAPI document can be generated
+        run: npm run openapi:export
+
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sentinelops
+          POSTGRES_PASSWORD: sentinelops
+          POSTGRES_DB: sentinelops_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U sentinelops -d sentinelops_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://sentinelops:sentinelops@localhost:5432/sentinelops_test?schema=public
+      REDIS_URL: redis://localhost:6379/1
+      JWT_SECRET: ci-access-secret-not-used-anywhere-real-000001
+      JWT_REFRESH_SECRET: ci-refresh-secret-not-used-anywhere-real-000002
+      WEBHOOK_SIGNING_SECRET: ci-webhook-secret-not-used-anywhere-real-000003
+      LOG_LEVEL: silent
+      ALLOW_PRIVATE_WEBHOOK_TARGETS: 'true'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - run: npm ci
+      - run: npx prisma generate
+
+      - name: Apply migrations
+        # migrate deploy, not db push: this proves the committed migration files actually
+        # produce the schema the code expects, which is the thing that will run in
+        # production.
+        run: npx prisma migrate deploy
+
+      - name: Unit tests with coverage
+        run: npm run test:cov
+
+      - name: Integration tests
+        run: npm run test:integration
+
+      - name: End-to-end tests
+        run: npm run test:e2e
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage/
+          retention-days: 7
+
+  security:
+    name: Security audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - run: npm ci
+
+      - name: Fail on high or critical advisories
+        # Low and moderate advisories in transitive dev dependencies are noise that would
+        # train people to ignore this job. High and critical block the build.
+        run: npm audit --audit-level=high
+
+      - name: Check for committed secrets
+        run: |
+          # A crude but effective guard against the specific mistake of committing a real
+          # .env. The example and test files are expected and explicitly excluded.
+          if git ls-files | grep -E '(^|/)\.env$'; then
+            echo "A .env file is committed. Remove it and rotate anything it contained."
+            exit 1
+          fi
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          push: false
+          load: true
+          tags: sentinelops:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify the image starts and fails closed on bad configuration
+        run: |
+          # Booting with a placeholder secret in production mode must fail. If this
+          # succeeds, the configuration guard has regressed.
+          if docker run --rm \
+            -e NODE_ENV=production \
+            -e DATABASE_URL=postgresql://u:p@localhost:5432/db \
+            -e REDIS_URL=redis://localhost:6379 \
+            -e JWT_SECRET=dev-only-access-token-secret-change-me-0123456789 \
+            -e JWT_REFRESH_SECRET=dev-only-refresh-token-secret-change-me-0123456789 \
+            -e WEBHOOK_SIGNING_SECRET=dev-only-webhook-secret-change-me-0123456789 \
+            sentinelops:ci node dist/main.js 2>&1 | tee /tmp/boot.log; then
+            echo "Expected the application to refuse placeholder secrets in production"
+            exit 1
+          fi
+          grep -q "development placeholder" /tmp/boot.log

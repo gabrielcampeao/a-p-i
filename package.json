@@ -29,7 +29,7 @@
     "prisma:studio": "prisma studio",
     "db:seed": "tsx prisma/seed.ts",
     "db:reset": "prisma migrate reset --force",
-    "openapi:export": "tsx scripts/export-openapi.ts",
+    "openapi:export": "ts-node --project tsconfig.json scripts/export-openapi.ts",
     "prepare": "node -e \"process.exit(0)\""
   },
   "prisma": {
@@ -81,6 +81,7 @@
     "prisma": "^7.10.0",
     "supertest": "^7.1.4",
     "ts-jest": "^29.4.4",
+    "ts-node": "^10.9.2",
     "tsx": "^4.20.6",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.46.0"
