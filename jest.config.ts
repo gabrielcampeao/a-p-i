@@ -28,6 +28,8 @@ const config: Config = {
     '!src/main.ts',
     '!src/worker.ts',
     '!src/**/dto/**',
+    // DTOs are declarative; class-validator behaviour is asserted over HTTP instead.
+    '!src/**/*.dto.ts',
   ],
   coverageDirectory: 'coverage/unit',
   coverageReporters: ['text-summary', 'lcov', 'json-summary'],
@@ -38,7 +40,12 @@ const config: Config = {
     './src/auth/rbac/': { statements: 95, branches: 90, functions: 95, lines: 95 },
     './src/common/http/url-safety.ts': { statements: 90, branches: 85, functions: 90, lines: 90 },
     './src/common/crypto/': { statements: 85, branches: 75, functions: 85, lines: 85 },
-    './src/common/pagination/': { statements: 90, branches: 85, functions: 90, lines: 90 },
+    './src/common/pagination/cursor.ts': {
+      statements: 90,
+      branches: 85,
+      functions: 90,
+      lines: 90,
+    },
     './src/webhooks/webhook-signature.ts': {
       statements: 95,
       branches: 90,

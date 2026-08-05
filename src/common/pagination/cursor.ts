@@ -30,12 +30,10 @@ export function decodeCursor(cursor: string): CursorPosition {
       details: { parameter: 'cursor' },
     });
 
-  let decoded: string;
-  try {
-    decoded = Buffer.from(cursor, 'base64url').toString('utf8');
-  } catch {
-    throw invalid();
-  }
+  // Buffer.from never throws for base64url - it ignores characters outside the alphabet -
+  // so a malformed cursor is caught by the structural checks below rather than by a
+  // try/catch that could never fire.
+  const decoded = Buffer.from(cursor, 'base64url').toString('utf8');
 
   const separator = decoded.indexOf('|');
   if (separator === -1) throw invalid();
