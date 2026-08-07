@@ -96,6 +96,13 @@ export class AllExceptionsFilter implements ExceptionFilter {
       return this.fromHttpException(exception);
     }
 
+    // body-parser rejects an oversized or malformed body before the request ever reaches
+    // a controller, and it throws a plain Error carrying a status rather than an
+    // HttpException. Without this branch those would surface as an opaque 500, which is
+    // both wrong and unhelpful to the client that sent them.
+    const bodyParserError = this.asBodyParserError(exception);
+    if (bodyParserError) return bodyParserError;
+
     // Prisma constraint failures that no service translated. Mapping them here keeps a
     // missed edge case from surfacing as a 500 with a schema-revealing message.
     if (isUniqueViolation(exception)) {
@@ -156,6 +163,27 @@ export class AllExceptionsFilter implements ExceptionFilter {
     }
 
     return { status, code: this.codeForStatus(status), message: exception.message };
+  }
+
+  private asBodyParserError(exception: unknown): NormalizedError | null {
+    if (typeof exception !== 'object' || exception === null) return null;
+
+    const candidate = exception as { type?: unknown; status?: unknown };
+    if (typeof candidate.type !== 'string' || !candidate.type.startsWith('entity.')) return null;
+
+    const status = typeof candidate.status === 'number' ? candidate.status : 400;
+    return status === 413
+      ? {
+          status,
+          code: ErrorCode.PAYLOAD_TOO_LARGE,
+          message: 'Request body exceeds the maximum accepted size',
+        }
+      : {
+          status: HttpStatus.BAD_REQUEST,
+          code: ErrorCode.VALIDATION_FAILED,
+          // Deliberately not the parser's own message, which can echo body content back.
+          message: 'Request body could not be parsed',
+        };
   }
 
   private codeForStatus(status: number): ErrorCodeValue {

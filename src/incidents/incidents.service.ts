@@ -275,17 +275,14 @@ export class IncidentsService {
     }
 
     const now = new Date();
-    const data: Prisma.IncidentUpdateInput = {
+    // Typed as the updateMany input on purpose: relation operations such as
+    // { assignee: { connect } } are not supported by updateMany and would fail at
+    // runtime, so the scalar foreign key is set directly.
+    const data: Prisma.IncidentUpdateManyMutationInput & { assigneeId?: string | null } = {
       ...(input.title !== undefined ? { title: input.title } : {}),
       ...(input.description !== undefined ? { description: input.description } : {}),
       ...(input.severity !== undefined ? { severity: input.severity } : {}),
-      ...(input.assigneeId !== undefined
-        ? {
-            assignee: input.assigneeId
-              ? { connect: { id: input.assigneeId } }
-              : { disconnect: true },
-          }
-        : {}),
+      ...(input.assigneeId !== undefined ? { assigneeId: input.assigneeId } : {}),
       ...(input.status !== undefined
         ? {
             status: input.status,

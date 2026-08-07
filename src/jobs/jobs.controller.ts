@@ -20,6 +20,7 @@ import { Permission } from '../auth/rbac/permissions';
 import { AuditAction } from '../audit/audit-actions';
 import { AuditService } from '../audit/audit.service';
 import { DeadLetterService } from './dead-letter.service';
+import { ALL_QUEUES } from './queue-names';
 import { QueueService } from './queue.service';
 
 export class ListFailedJobsQueryDto extends CursorPaginationQuery {
@@ -132,16 +133,13 @@ export class JobsController {
   })
   async queueDepth() {
     await this.queues.refreshDepthMetrics();
-    const counts = await Promise.all(
-      ['escalation', 'notifications', 'webhook-delivery', 'outbox-relay', 'maintenance'].map(
-        async (name) => ({
-          queue: name,
-          counts: await this.queues
-            .queue(name as never)
-            .getJobCounts('waiting', 'active', 'delayed', 'failed'),
-        }),
-      ),
+    return Promise.all(
+      ALL_QUEUES.map(async (name) => ({
+        queue: name,
+        counts: await this.queues
+          .queue(name)
+          .getJobCounts('waiting', 'active', 'delayed', 'failed'),
+      })),
     );
-    return counts;
   }
 }

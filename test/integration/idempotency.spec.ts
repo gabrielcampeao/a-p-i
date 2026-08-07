@@ -127,10 +127,14 @@ describe('Idempotency (integration)', () => {
     const key = randomUUID();
     await openIncident(key).expect(201);
 
-    // Age the record past its TTL rather than waiting 24 hours for it.
+    // Age the record past its TTL rather than waiting 24 hours for it. createdAt moves
+    // too, because idempotency_keys_expires_after_creation ties the two together.
     await context.prisma.idempotencyKey.updateMany({
       where: { key },
-      data: { expiresAt: new Date(Date.now() - 1000) },
+      data: {
+        createdAt: new Date(Date.now() - 48 * 3_600_000),
+        expiresAt: new Date(Date.now() - 1000),
+      },
     });
 
     const afterExpiry = await openIncident(key).expect(201);

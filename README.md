@@ -1,0 +1,591 @@
+# SentinelOps
+
+A multi-tenant incident response and automation platform. Monitoring systems push alerts
+in, SentinelOps deduplicates them into incidents, pages the right people on a schedule,
+and keeps an auditable record of what happened and who did what.
+
+It is a backend project, built to show how the parts of a production system fit together:
+tenant isolation, an explicit domain model, idempotent APIs, background processing with a
+dead-letter path, and observability you could actually operate against.
+
+```
+POST /v1/alerts ──▶ deduplicate ──▶ incident ──▶ escalation ladder ──▶ page responders
+                         │              │                                    │
+                         │              ├──▶ timeline (who did what, when)    │
+                         │              ├──▶ outbox ──▶ signed webhooks       │
+                         │              └──▶ audit log (append-only)          │
+                         │                                                    │
+                         └──────────── repeat alerts join the open incident ──┘
+```
+
+---
+
+## Contents
+
+- [What it does](#what-it-does)
+- [Architecture](#architecture)
+- [Stack](#stack)
+- [Getting started](#getting-started)
+- [Configuration](#configuration)
+- [Database](#database)
+- [API](#api)
+- [Security model](#security-model)
+- [Multi-tenancy](#multi-tenancy)
+- [Background jobs](#background-jobs)
+- [Observability](#observability)
+- [Testing](#testing)
+- [Deployment](#deployment)
+- [Troubleshooting](#troubleshooting)
+- [Known limitations](#known-limitations)
+- [Further reading](#further-reading)
+
+---
+
+## What it does
+
+**Alert ingestion and deduplication.** Monitoring systems are chatty and retry
+aggressively. `POST /v1/alerts` deduplicates at two independent levels: an `externalId`
+that has been seen before is a no-op, and an alert whose *fingerprint* matches an open
+incident joins that incident instead of opening another. A condition firing every thirty
+seconds for an hour produces one incident, not one hundred and twenty.
+
+**Incident lifecycle.** `TRIGGERED → INVESTIGATING → IDENTIFIED → MITIGATING → RESOLVED →
+CLOSED`, enforced by an explicit state machine. Invalid transitions return a
+machine-readable error that lists what *would* have been allowed. Every transition writes
+a timeline event, and the lifecycle timestamps are constrained by the database so MTTA and
+MTTR cannot silently drift from reality.
+
+**Escalation.** Policies define a ladder of levels, each with a delay and a set of team or
+user targets. Unacknowledged incidents walk the ladder in the background. SEV1 skips the
+first delay, because a five-minute silence is the wrong default when the payment path is
+down.
+
+**Runbooks** are versioned, and published versions are immutable — editing one opens a new
+draft. A responder who followed version 2 during an incident can still show exactly what
+version 2 said.
+
+**Postmortems** are one per incident, require a root cause before publication, and are
+frozen once published.
+
+**Webhooks** are signed with HMAC-SHA256 over a payload that binds the timestamp and event
+id, so a captured delivery cannot be replayed. Endpoint secrets are encrypted at rest and
+returned exactly once.
+
+**Audit log** is append-only — a database trigger rejects `UPDATE` and `DELETE`, so
+tampering requires database superuser access rather than a bug in an API handler.
+
+---
+
+## Architecture
+
+A **modular monolith**: one deployable, with modules that only talk to each other through
+exported services rather than by reaching into each other's tables. Every module is a
+seam where a service could be cut out later, and none of them has been cut out now,
+because a five-service deployment for this amount of domain would be cost without benefit.
+
+```
+                     ┌─────────────────────────────────────────┐
+   HTTP ────────────▶│  Guards: authenticate → rate limit →    │
+                     │          authorize                      │
+                     └───────────────────┬─────────────────────┘
+                                         │
+                     ┌───────────────────▼─────────────────────┐
+                     │  Domain modules                         │
+                     │  incidents · alerts · escalation ·      │
+                     │  runbooks · postmortems · webhooks ·    │
+                     │  services · teams · organizations       │
+                     └───────┬─────────────────────┬───────────┘
+                             │                     │
+                    ┌────────▼────────┐   ┌────────▼─────────┐
+                    │   PostgreSQL    │   │  Transactional   │
+                    │  source of      │   │  outbox (same    │
+                    │  truth          │   │  transaction)    │
+                    └─────────────────┘   └────────┬─────────┘
+                                                   │  relay
+                    ┌─────────────────┐   ┌────────▼─────────┐
+                    │      Redis      │◀──│   BullMQ queues  │
+                    │  locks · rate   │   │  escalation ·    │
+                    │  limits · queues│   │  webhooks · ...  │
+                    └─────────────────┘   └────────┬─────────┘
+                                                   │
+                                          ┌────────▼─────────┐
+                                          │ Workers          │
+                                          │ (same image,     │
+                                          │  APP_ROLE=worker)│
+                                          └──────────────────┘
+```
+
+Three decisions shape most of the code:
+
+**PostgreSQL is the source of truth; Redis is never.** Redis holds rate-limit counters,
+queue state and short-lived coordination. Losing it degrades the system; it does not lose
+data.
+
+**Domain events go through a transactional outbox.** Enqueuing a webhook job directly from
+a service method is wrong in both directions — before commit, a rolled-back transaction
+still notifies the customer; after commit, a crash loses the notification silently.
+Writing the event to Postgres in the same transaction makes the two atomic, and a relay
+worker moves committed rows onto the queue. That gives at-least-once delivery, which is
+why every consumer downstream is written to be idempotent.
+
+**The API and the workers are the same image.** `APP_ROLE` decides which half comes up, so
+a burst of webhook retries cannot compete with request handling for CPU, and each half
+scales on its own signal.
+
+Detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) ·
+Decisions and their trade-offs: [docs/DECISIONS.md](docs/DECISIONS.md)
+
+---
+
+## Stack
+
+| Concern | Choice | Why |
+| --- | --- | --- |
+| Runtime | Node.js 24 LTS, TypeScript 5.9 (strict) | `noUncheckedIndexedAccess` and friends on |
+| Framework | NestJS 11 | Explicit DI, and guards/interceptors make cross-cutting concerns impossible to forget |
+| Database | PostgreSQL 16 | Constraints, partial-index tricks, advisory locks, `SKIP LOCKED` |
+| ORM | Prisma 7 with the `pg` driver adapter | Typed queries; the connection pool is ours to tune |
+| Cache / queues | Redis 7, BullMQ 5 | Delayed jobs, retries with backoff, atomic Lua |
+| Passwords | Argon2id (`@node-rs/argon2`) | Memory-hard, prebuilt binaries, no C toolchain needed |
+| Logging | Pino via nestjs-pino | Structured JSON with explicit redaction |
+| Metrics | prom-client | Plain Prometheus exposition |
+| Tests | Jest 30, Supertest | Unit, integration and E2E against real services |
+
+NestJS 11 rather than 12 is deliberate — see
+[ADR-0009](docs/DECISIONS.md#adr-0009-stay-on-the-commonjs-nestjs-11-line).
+
+---
+
+## Getting started
+
+### With Docker (recommended)
+
+```bash
+git clone <repository-url> sentinelops && cd sentinelops
+cp .env.example .env
+
+docker compose up -d          # postgres, redis, migrations, api, worker
+docker compose exec api npx prisma migrate deploy   # only if you skipped the migrate service
+npm install && npm run db:seed                      # demo data
+```
+
+The API is on <http://localhost:3000>, documentation on <http://localhost:3000/docs>.
+
+### Without Docker
+
+Requires Node.js 24+, PostgreSQL 16+ and Redis 7+ running locally.
+
+```bash
+npm install
+cp .env.example .env           # adjust DATABASE_URL and REDIS_URL
+npx prisma generate
+npx prisma migrate deploy
+npm run db:seed
+npm run start:dev              # API and workers in one process (APP_ROLE=all)
+```
+
+### Demo credentials
+
+`npm run db:seed` creates **Acme Engineering** with six services, three teams, two
+escalation policies, incidents across the lifecycle, versioned runbooks and a published
+postmortem.
+
+| Email | Role | Password |
+| --- | --- | --- |
+| `owner@acme.local` | OWNER | `sentinelops-demo-2026` |
+| `admin@acme.local` | ADMIN | `sentinelops-demo-2026` |
+| `responder@acme.local` | RESPONDER | `sentinelops-demo-2026` |
+| `viewer@acme.local` | VIEWER | `sentinelops-demo-2026` |
+
+> These are demo credentials for a local database. The seed refuses to run with
+> `NODE_ENV=production`.
+
+Try it:
+
+```bash
+TOKEN=$(curl -s localhost:3000/v1/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"email":"responder@acme.local","password":"sentinelops-demo-2026"}' \
+  | node -pe 'JSON.parse(require("fs").readFileSync(0)).accessToken')
+
+curl -s localhost:3000/v1/incidents?activeOnly=true -H "authorization: Bearer $TOKEN"
+```
+
+Ingest an alert as a machine would — the seed prints a ready-to-use API key.
+
+---
+
+## Configuration
+
+Every variable is validated by a Zod schema at boot
+([`src/config/env.validation.ts`](src/config/env.validation.ts)). Invalid configuration
+means the process exits with a list of every problem, rather than starting half-configured.
+
+Required everywhere:
+
+| Variable | Notes |
+| --- | --- |
+| `DATABASE_URL` | PostgreSQL connection string |
+| `REDIS_URL` | Redis connection string |
+| `JWT_SECRET` | ≥32 chars, access tokens |
+| `JWT_REFRESH_SECRET` | ≥32 chars, must differ from `JWT_SECRET` |
+| `WEBHOOK_SIGNING_SECRET` | ≥32 chars, also derives the key that encrypts endpoint secrets |
+
+Production additionally **refuses to start** if any secret still contains a placeholder
+from `.env.example`, if `CORS_ORIGINS` is `*`, if `LOG_PRETTY` is on, or if
+`ALLOW_PRIVATE_WEBHOOK_TARGETS` is enabled. Failing to boot is the correct response to a
+configuration that would be quietly insecure.
+
+`APP_ROLE` selects the topology: `api` (HTTP only), `worker` (queue consumers only) or
+`all` (both — convenient locally).
+
+The full list, with defaults and explanations, is in [`.env.example`](.env.example).
+
+---
+
+## Database
+
+21 tables. Every table holding customer data carries `organization_id`, and every index
+supporting a list query leads with it.
+
+```
+Organization ─┬─ Membership ── User ── Session (refresh token chain)
+              ├─ Team ── TeamMember
+              ├─ Service ──────────────┬─ Incident ─┬─ IncidentTimelineEvent
+              ├─ EscalationPolicy ─────┘            ├─ IncidentResponder
+              │    └─ EscalationLevel               ├─ Alert
+              │         └─ EscalationTarget         └─ Postmortem
+              ├─ Runbook ── RunbookVersion
+              ├─ Webhook ── WebhookDelivery
+              ├─ ApiKey
+              ├─ AuditLog (append-only)
+              ├─ IdempotencyKey
+              ├─ OutboxEvent
+              └─ FailedJob (dead letters)
+```
+
+Invariants live in the database wherever they can, not only in service methods:
+
+- **One open incident per fingerprint** — `UNIQUE (organization_id, active_dedup_key)`,
+  with the key released on resolve. NULLs do not collide in Postgres, so plain uniqueness
+  gives us partial uniqueness for free.
+- **Lifecycle coherence** — CHECK constraints tie `resolved_at` and `closed_at` to the
+  status, so an incorrect transition fails at the database.
+- **Per-tenant incident numbers** — a `next_incident_number()` function takes a
+  transaction-scoped advisory lock on *that organization only*, so two tenants never
+  contend.
+- **Append-only audit** — a trigger raises on `UPDATE` and `DELETE`.
+- **Escalation targets** — a CHECK enforces exactly one of team or user, matching the type.
+
+Migrations:
+
+```bash
+npx prisma migrate dev --name what_changed   # develop
+npx prisma migrate deploy                    # deploy (idempotent, safe to re-run)
+npm run db:reset                             # drop, re-migrate, re-seed (local only)
+```
+
+Detail: [docs/DATABASE.md](docs/DATABASE.md)
+
+---
+
+## API
+
+REST, versioned under `/v1`. Interactive documentation at `/docs`; the machine-readable
+document is at `/docs/openapi.json` or via `npm run openapi:export`.
+
+```
+POST   /v1/auth/register              POST   /v1/incidents
+POST   /v1/auth/login                 GET    /v1/incidents
+POST   /v1/auth/refresh               GET    /v1/incidents/:id
+POST   /v1/auth/logout                PATCH  /v1/incidents/:id
+POST   /v1/auth/logout-all            POST   /v1/incidents/:id/acknowledge
+GET    /v1/auth/sessions              POST   /v1/incidents/:id/resolve
+POST   /v1/auth/password-reset/…      POST   /v1/incidents/:id/close
+                                      GET    /v1/incidents/:id/timeline
+GET    /v1/organization
+GET    /v1/organization/members       POST   /v1/alerts        (API key)
+POST   /v1/organization/members       GET    /v1/alerts
+PATCH  /v1/organization/members/:id/role
+                                      GET    /v1/runbooks · /v1/postmortems
+GET/POST /v1/services · /v1/teams     GET/POST /v1/webhooks · /v1/api-keys
+GET/POST /v1/escalation-policies      GET    /v1/audit-logs · /v1/jobs/failed
+```
+
+**Errors** are uniform. Branch on `code`, never on `message`:
+
+```json
+{
+  "statusCode": 422,
+  "code": "INCIDENT_INVALID_TRANSITION",
+  "message": "Incident cannot transition from RESOLVED to INVESTIGATING",
+  "requestId": "3f9a2c7e-11b4-4a6d-9c08-5d2e7a1b3c4f",
+  "details": { "from": "RESOLVED", "to": "INVESTIGATING", "allowed": ["CLOSED"] }
+}
+```
+
+**Idempotency.** Send `Idempotency-Key` on `POST /v1/incidents` and `POST /v1/alerts`.
+A repeat returns the original response with `Idempotent-Replay: true`; the same key with a
+different body is rejected rather than silently served from cache.
+
+**Pagination** is keyset, not offset — pass the previous response's `nextCursor` as
+`?cursor=`. `OFFSET 5000` makes Postgres walk and discard five thousand rows, and rows
+inserted while a client pages cause items to be shown twice or skipped. Cursors over
+`(created_at, id)` cost the same on page 500 as on page 1 and are stable under concurrent
+writes.
+
+**Request ids.** Every response carries `X-Request-Id`; a client-supplied one is accepted
+if it matches `[A-Za-z0-9_-]{8,64}` and replaced otherwise. The same id appears in logs,
+error bodies and audit rows.
+
+Detail: [docs/API.md](docs/API.md)
+
+---
+
+## Security model
+
+| Control | Implementation |
+| --- | --- |
+| Passwords | Argon2id, 19 MiB / 2 iterations, per-password salt |
+| Account enumeration | Login burns equivalent CPU on unknown accounts; password reset always returns 202 |
+| Access tokens | HS256, 15 min, algorithm pinned, issuer and audience checked |
+| Refresh tokens | Rotated on every use; replay of a rotated token revokes the entire session chain |
+| Immediate revocation | `tokens_valid_from` invalidates tokens already in circulation, with no blocklist |
+| Authorization | Permission matrix; a globally registered deny-by-default guard |
+| Tenant isolation | `organization_id` from the verified principal in every query predicate |
+| IDOR | Foreign resources return 404, never 403 |
+| API keys | SHA-256 stored, shown once, narrowly scoped, accepted only on opted-in routes |
+| SSRF | Protocol, hostname, and *every resolved address* checked; connections pinned to the validated IP |
+| Webhooks | HMAC-SHA256 over `version:timestamp:eventId:body`, 5-minute tolerance |
+| Secrets at rest | AES-256-GCM with HKDF-derived, purpose-bound keys |
+| Rate limiting | Redis sliding window via an atomic Lua script |
+| Mass assignment | `whitelist` + `forbidNonWhitelisted` — unknown properties are a 400 |
+| Error responses | Opaque 500s; stack traces go to logs only |
+| Logs | Explicit pino serialisers plus a redaction list |
+
+Two that are worth reading the code for:
+
+**Refresh-token reuse detection.** Each login starts a session *family*; each refresh marks
+the current row rotated and appends a child. Presenting an already-rotated token means a
+copy exists somewhere it should not, and since we cannot tell which holder is the thief,
+the whole family is burned. The detector is a conditional `UPDATE`, not a read — two
+concurrent refreshes both pass a read, and exactly one wins the update.
+
+**SSRF.** Hostname checks alone are useless: an attacker controls DNS for their own domain
+and can point it at `169.254.169.254`. So every resolved address is checked, *and* the
+socket connects to the address that was validated, via a custom `lookup`. A second DNS
+query would let the attacker answer "public" for the check and "metadata" for the
+connection.
+
+Detail: [docs/SECURITY.md](docs/SECURITY.md)
+
+---
+
+## Multi-tenancy
+
+Shared database, shared schema, `organization_id` on every tenant-owned row.
+
+The rule that makes it hold: **the tenant is always taken from the verified principal,
+never from the request.** No endpoint accepts an organization id as a parameter, so there
+is nothing for a caller to tamper with. `@CurrentOrg()` reads it from the authenticated
+principal, and every repository method takes it as an argument and puts it in the `WHERE`
+clause — there is no code path that reaches a row by id alone.
+
+Referenced ids in request bodies are checked too. Assigning an incident to a user, or a
+service to a team, verifies that the referenced row belongs to the caller's tenant — the
+foreign key alone would happily allow a cross-tenant reference.
+
+`test/e2e/tenant-isolation.spec.ts` enumerates everything one organization owns and points
+a second organization at every id, on every endpoint that accepts one.
+
+---
+
+## Background jobs
+
+Five queues, split by failure domain so a dead webhook endpoint cannot delay a page:
+
+| Queue | Work | Concurrency |
+| --- | --- | --- |
+| `escalation` | Walk the ladder for unacknowledged incidents | 10 |
+| `notifications` | Deliver pages | 15 |
+| `webhook-delivery` | Outbound HTTP with retries | 20 |
+| `outbox-relay` | Move committed events onto the queue (every 2s) | 1 |
+| `maintenance` | Stale incidents, postmortem reminders, purges | 2 |
+
+Retries use exponential backoff from a 2 s base. Jobs that exhaust their retries are
+copied into the `failed_jobs` table — Redis is memory-bound, trimmed, and the first thing
+flushed during an outage, which makes it a poor system of record. The dead letter store is
+queryable, tenant-scoped, and exposed at `GET /v1/jobs/failed` with retry and discard.
+**Payloads are redacted on the way in**, so an operator inspecting the DLQ never sees a
+secret that rode along on a job.
+
+Every job is idempotent, because at-least-once delivery means they genuinely do run twice:
+
+- Escalation advances on a conditional `UPDATE` of `(round, level)`, which only ever moves
+  forward. A replayed job matches nothing and exits without paging anyone.
+- Webhook delivery converges on one `WebhookDelivery` row per `(endpoint, event)`.
+- Producers pass deterministic `jobId`s, so BullMQ rejects a duplicate enqueue outright.
+
+---
+
+## Observability
+
+**Logs** are structured JSON with the request id, organization and user on every line.
+Serialisers are explicit allow-lists, so a field that is not named cannot leak; a redaction
+list covers the rest.
+
+**Metrics** at `GET /metrics`, optionally bearer-protected via `METRICS_TOKEN`:
+
+```
+sentinelops_http_requests_total{method,route,status}
+sentinelops_http_request_duration_seconds        # histogram
+sentinelops_incidents_active{severity}           # gauge
+sentinelops_incidents_created_total{severity,origin}
+sentinelops_alerts_ingested_total{source,outcome}
+sentinelops_escalations_total{level}
+sentinelops_queue_depth{queue,state}
+sentinelops_jobs_processed_total{queue,job,outcome}
+sentinelops_dead_letter_jobs_total{queue,job}
+sentinelops_webhook_deliveries_total{outcome}
+sentinelops_auth_failures_total{reason}          # refresh_reuse here is a live incident
+sentinelops_dependency_up{dependency}
+```
+
+Route labels are templates (`/v1/incidents/:id`), never resolved paths — a label containing
+an incident id creates one time series per incident and eventually takes the scrape down.
+
+**Health.** `GET /health/live` checks nothing external: a liveness probe that touches the
+database turns a brief database blip into a rolling restart of every instance.
+`GET /health/ready` checks Postgres and Redis and returns 503 when either is down, so the
+instance is drained instead of serving errors.
+
+Detail: [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md)
+
+---
+
+## Testing
+
+```bash
+npm test                  # unit — no database, no network, ~2s
+npm run test:cov          # unit with coverage thresholds
+npm run test:integration  # against real Postgres and Redis
+npm run test:e2e          # full journeys and the security negatives
+npm run lint && npm run typecheck && npm run build
+```
+
+Integration and E2E need the datastores running (`docker compose up -d postgres redis`)
+and a migrated test database:
+
+```bash
+export DATABASE_URL='postgresql://sentinelops:sentinelops@localhost:5432/sentinelops_test?schema=public'
+npx prisma migrate deploy
+npm run test:integration && npm run test:e2e
+```
+
+The split is by what each layer can actually prove. Unit tests cover pure logic — the
+state machine, the permission matrix, SSRF validation, signatures, pagination. Integration
+tests cover what a fake cannot: constraint violations, transaction boundaries, advisory
+locks, the rate limiter's Lua script, and races that only appear when statements genuinely
+commit. E2E tests walk complete journeys and then attack them.
+
+Coverage thresholds are scoped to the modules where a regression is a security or
+correctness incident, rather than a single global number that controllers could satisfy
+without saying anything about the rules that matter.
+
+---
+
+## Deployment
+
+The image is multi-stage; the runtime layer carries no compiler, no dev dependencies and
+no source. It runs as `node`, uses `tini` as init so `SIGTERM` reaches the process, and
+caps the heap so Node does not grow past its container limit.
+
+```bash
+docker build -t sentinelops:latest .
+docker run --rm -e DATABASE_URL=... -e REDIS_URL=... ... sentinelops:latest
+```
+
+Run migrations as a release step, then the API and workers as separate services:
+
+```bash
+npx prisma migrate deploy                     # release
+node dist/main.js     # APP_ROLE=api
+node dist/worker.js   # APP_ROLE=worker
+```
+
+**Graceful shutdown** is wired through Nest's shutdown hooks: on `SIGTERM` the HTTP server
+stops accepting connections, BullMQ workers finish their in-flight jobs before closing,
+and the Postgres and Redis pools are closed. Nothing is abandoned half-done, which is what
+makes a rolling deploy safe.
+
+Nothing is cloud-specific. It runs anywhere that can run a container with a Postgres and a
+Redis — Render, Railway, Fly.io, ECS, Kubernetes. Point the health check at `/health/live`
+and the readiness probe at `/health/ready`.
+
+---
+
+## Troubleshooting
+
+**`Invalid environment configuration`** — the message lists every problem. In production,
+placeholder secrets, wildcard CORS and private webhook targets are refused on purpose.
+
+**`P1012` or "datasource property url is no longer supported"** — Prisma 7 keeps the
+connection string in `prisma.config.ts`, not in the schema. `prisma.config.ts` loads
+`.env`, so make sure it exists.
+
+**`next_incident_number does not exist`** — the second migration has not been applied. Run
+`npx prisma migrate deploy`.
+
+**`/health/ready` returns 503** — the body names the failing dependency and the error.
+Liveness stays green on purpose, so the container is not restarted for a datastore blip.
+
+**Rate limiter logs "unavailable, allowing request"** — Redis is unreachable and the
+limiter is failing *open*, deliberately: failing closed would turn a cache outage into a
+total authentication outage. The instance is already failing readiness and being drained.
+See [docs/SECURITY.md](docs/SECURITY.md#rate-limiting).
+
+**Escalation never fires** — check `APP_ROLE`. An `api`-only process enqueues but does not
+consume; something must run as `worker` or `all`.
+
+**Webhook says `UNSAFE_URL` locally** — private targets are blocked by default. Set
+`ALLOW_PRIVATE_WEBHOOK_TARGETS=true` for local development; it is refused in production.
+
+---
+
+## Known limitations
+
+Stated plainly, because a portfolio project that pretends to be finished is less
+interesting than one that knows where its edges are.
+
+- **No email or paging transport.** `NotificationWorker` logs what it would send. The
+  queue, retry policy, dead-letter path and idempotency around it are real; a provider is
+  added by replacing one method. Password reset and email verification tokens are logged
+  in development for the same reason.
+- **No on-call schedules.** Escalation targets are teams and users, not rotations. Real
+  on-call scheduling is a calendar problem and a substantial feature in its own right.
+- **Runbook steps are not executed.** They are reference text shown to a responder. A
+  platform that runs operator-supplied shell commands is a remote code execution feature.
+- **No MTTA/MTTR reporting endpoints.** The timestamps and constraints that make them
+  computable are in place; the aggregation endpoints are not built.
+- **Single-region assumptions.** No read replicas, no partitioning. Both are the right next
+  step once alert volume justifies them — see [ADR-0010](docs/DECISIONS.md).
+- **The rate limiter fails open.** A deliberate trade-off, documented, metered and logged.
+
+---
+
+## Further reading
+
+| Document | Contents |
+| --- | --- |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Module boundaries, request lifecycle, the outbox, worker topology |
+| [docs/SECURITY.md](docs/SECURITY.md) | Threat model, every control, and the review findings |
+| [docs/API.md](docs/API.md) | Conventions, idempotency, pagination, the full error catalogue |
+| [docs/DATABASE.md](docs/DATABASE.md) | Schema, indexes, constraints, query patterns |
+| [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md) | Logging, metrics, health, what to alert on |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | ADRs — what was chosen, what was rejected, and why |
+
+---
+
+## License
+
+MIT

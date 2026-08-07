@@ -101,10 +101,15 @@ export class ApiKeysService {
    * attacker which of their guesses named a real key.
    */
   async authenticate(rawKey: string): Promise<ApiKey | null> {
-    const parts = rawKey.split('_');
-    if (parts.length !== 3 || parts[0] !== KEY_PREFIX) return null;
+    // Split on the first two separators only. The secret is base64url, which legitimately
+    // contains underscores, so splitting on every one of them would reject most keys.
+    const firstSeparator = rawKey.indexOf('_');
+    const secondSeparator = rawKey.indexOf('_', firstSeparator + 1);
+    if (firstSeparator === -1 || secondSeparator === -1) return null;
+    if (rawKey.slice(0, firstSeparator) !== KEY_PREFIX) return null;
+    if (secondSeparator === rawKey.length - 1) return null;
 
-    const prefix = `${parts[0]}_${parts[1]}`;
+    const prefix = rawKey.slice(0, secondSeparator);
     const record = await this.prisma.apiKey.findUnique({ where: { prefix } });
     if (!record) return null;
 

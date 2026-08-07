@@ -103,9 +103,14 @@ describe('Sessions and refresh rotation (integration)', () => {
   });
 
   it('rejects an expired refresh token', async () => {
+    // createdAt moves with it: sessions_expiry_after_creation requires expires_at to be
+    // later than created_at, so backdating only the expiry would violate the constraint.
     await context.prisma.session.updateMany({
       where: { userId: tenant.owner.userId },
-      data: { expiresAt: new Date(Date.now() - 1000) },
+      data: {
+        createdAt: new Date(Date.now() - 60 * 24 * 3_600_000),
+        expiresAt: new Date(Date.now() - 1000),
+      },
     });
 
     const response = await refresh(tenant.ownerRefreshToken).expect(401);
