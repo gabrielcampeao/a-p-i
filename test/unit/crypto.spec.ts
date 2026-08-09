@@ -3,7 +3,6 @@ import {
   decryptSecret,
   encryptSecret,
   generateToken,
-  hmacSha256,
   safeEqual,
   sha256,
 } from '../../src/common/crypto/crypto.util';
@@ -50,7 +49,7 @@ describe('crypto utilities', () => {
     });
   });
 
-  describe('sha256 and hmacSha256', () => {
+  describe('sha256', () => {
     it('produces a stable 64-character hex digest', () => {
       expect(sha256('sentinelops')).toMatch(/^[0-9a-f]{64}$/);
       expect(sha256('sentinelops')).toBe(sha256('sentinelops'));
@@ -58,11 +57,6 @@ describe('crypto utilities', () => {
 
     it('changes completely for a one-character difference', () => {
       expect(sha256('sentinelops')).not.toBe(sha256('sentinelopt'));
-    });
-
-    it('keys the HMAC on the secret', () => {
-      expect(hmacSha256('key-a', 'payload')).not.toBe(hmacSha256('key-b', 'payload'));
-      expect(hmacSha256('key-a', 'payload')).toBe(hmacSha256('key-a', 'payload'));
     });
   });
 

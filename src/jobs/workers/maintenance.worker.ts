@@ -6,6 +6,7 @@ import { RedisService } from '../../common/redis/redis.service';
 import { AppConfigService } from '../../config/app-config.service';
 import { MetricsService } from '../../metrics/metrics.service';
 import { AlertsService } from '../../alerts/alerts.service';
+import { IncidentsService } from '../../incidents/incidents.service';
 import { PostmortemsService } from '../../postmortems/postmortems.service';
 import { SessionService } from '../../auth/session.service';
 import { DeadLetterService } from '../dead-letter.service';
@@ -28,6 +29,7 @@ export class MaintenanceWorker extends BaseWorker {
     private readonly prisma: PrismaService,
     private readonly postmortems: PostmortemsService,
     private readonly alerts: AlertsService,
+    private readonly incidents: IncidentsService,
     private readonly sessions: SessionService,
     private readonly queues: QueueService,
     private readonly config: AppConfigService,
@@ -39,6 +41,7 @@ export class MaintenanceWorker extends BaseWorker {
     switch (job.name) {
       case JobName.DetectStaleIncidents:
         await this.detectStaleIncidents();
+        await this.refreshGauges();
         return;
       case JobName.RemindPostmortem:
         await this.remindPostmortems();
@@ -49,6 +52,31 @@ export class MaintenanceWorker extends BaseWorker {
       default:
         this.logger.warn(`Unknown maintenance job "${job.name}"`);
     }
+  }
+
+  /**
+   * Refreshes the gauges that describe current state rather than counting events.
+   *
+   * Gauges cannot be maintained incrementally from request handlers - a process restart
+   * would leave them wrong forever - so they are recomputed on the sweep that already
+   * runs every minute.
+   */
+  private async refreshGauges(): Promise<void> {
+    const counts = await this.incidents.countActiveBySeverity();
+    const seen = new Set<string>();
+
+    for (const row of counts) {
+      this.metrics.activeIncidents.set({ severity: row.severity }, row.count);
+      seen.add(row.severity);
+    }
+
+    // A severity with no active incidents must be reported as zero rather than left at
+    // its last value, or a resolved SEV1 would appear to still be burning.
+    for (const severity of ['SEV1', 'SEV2', 'SEV3', 'SEV4']) {
+      if (!seen.has(severity)) this.metrics.activeIncidents.set({ severity }, 0);
+    }
+
+    await this.queues.refreshDepthMetrics();
   }
 
   /**

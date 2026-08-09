@@ -1,6 +1,7 @@
 import { Logger, Module, type OnApplicationBootstrap } from '@nestjs/common';
 import { AlertsModule } from '../../alerts/alerts.module';
 import { EscalationModule } from '../../escalation/escalation.module';
+import { IncidentsModule } from '../../incidents/incidents.module';
 import { PostmortemsModule } from '../../postmortems/postmortems.module';
 import { WebhooksModule } from '../../webhooks/webhooks.module';
 import { OutboxService } from '../../common/events/outbox.service';
@@ -19,7 +20,7 @@ import { WebhookDeliveryWorker } from './webhook-delivery.worker';
  * the same code, and the role decides which half comes up.
  */
 @Module({
-  imports: [EscalationModule, WebhooksModule, PostmortemsModule, AlertsModule],
+  imports: [EscalationModule, WebhooksModule, PostmortemsModule, AlertsModule, IncidentsModule],
   providers: [
     OutboxService,
     EscalationWorker,

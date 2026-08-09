@@ -2,7 +2,6 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
-  createHmac,
   hkdfSync,
   randomBytes,
   timingSafeEqual,
@@ -26,10 +25,6 @@ export function safeEqual(a: string, b: string): boolean {
   const right = Buffer.from(b, 'utf8');
   if (left.length !== right.length) return false;
   return timingSafeEqual(left, right);
-}
-
-export function hmacSha256(secret: string, payload: string): string {
-  return createHmac('sha256', secret).update(payload, 'utf8').digest('hex');
 }
 
 const ENCRYPTION_ALGORITHM = 'aes-256-gcm';

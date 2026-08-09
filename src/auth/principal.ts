@@ -41,7 +41,3 @@ export function principalActorId(principal: Principal): string | null {
 export function principalLabel(principal: Principal): string {
   return principal.kind === 'user' ? principal.email : `api-key:${principal.name}`;
 }
-
-export function hasPermission(principal: Principal, permission: PermissionValue): boolean {
-  return principal.permissions.has(permission);
-}

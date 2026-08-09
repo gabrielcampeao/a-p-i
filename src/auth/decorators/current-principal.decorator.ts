@@ -3,8 +3,6 @@ import type { Request } from 'express';
 import { ErrorCode, UnauthorizedError } from '../../common/errors/app-error';
 import { isUserPrincipal, type Principal, type UserPrincipal } from '../principal';
 
-export const PRINCIPAL_PROPERTY = 'principal';
-
 function read(context: ExecutionContext): Principal {
   const request = context.switchToHttp().getRequest<Request & { principal?: Principal }>();
   const principal = request.principal;

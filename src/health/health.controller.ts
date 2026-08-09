@@ -1,9 +1,10 @@
-import { Controller, Get, ServiceUnavailableException, VERSION_NEUTRAL } from '@nestjs/common';
+import { Controller, Get, VERSION_NEUTRAL } from '@nestjs/common';
 import { ApiExcludeController } from '@nestjs/swagger';
 import { PrismaService } from '../database/prisma.service';
 import { RedisService } from '../common/redis/redis.service';
 import { MetricsService } from '../metrics/metrics.service';
 import { Public } from '../auth/decorators/public.decorator';
+import { ServiceUnavailableError } from '../common/errors/app-error';
 
 interface DependencyStatus {
   status: 'up' | 'down';
@@ -61,9 +62,13 @@ export class HealthController {
       dependencies: { database, redis },
     };
 
-    // 503 is what an orchestrator acts on; the body explains which dependency is at fault
-    // for the human reading the probe output.
-    if (response.status !== 'ok') throw new ServiceUnavailableException(response);
+    // 503 is what an orchestrator acts on; the details name the dependency at fault for
+    // the human reading the probe output.
+    if (response.status !== 'ok') {
+      throw new ServiceUnavailableError('One or more dependencies are unavailable', {
+        details: { dependencies: response.dependencies },
+      });
+    }
     return response;
   }
 

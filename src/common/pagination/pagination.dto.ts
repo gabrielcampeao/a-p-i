@@ -1,4 +1,4 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { IsIn, IsInt, IsOptional, IsString, Max, MaxLength, Min } from 'class-validator';
 
@@ -32,22 +32,4 @@ export class CursorPaginationQuery {
   @IsOptional()
   @IsIn(['asc', 'desc'])
   order: 'asc' | 'desc' = 'desc';
-}
-
-/**
- * Swagger cannot infer the element type of a generic, so each controller declares the
- * concrete shape with ApiOkResponse and this class documents the envelope.
- */
-export class PaginatedResponse<T> {
-  @ApiProperty({ isArray: true })
-  data!: T[];
-
-  @ApiProperty({
-    nullable: true,
-    description: 'Pass as ?cursor= to fetch the next page. null when the feed is exhausted.',
-  })
-  nextCursor!: string | null;
-
-  @ApiProperty({ description: 'Whether another page exists.' })
-  hasMore!: boolean;
 }

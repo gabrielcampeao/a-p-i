@@ -119,20 +119,4 @@ export class TeamsService {
     const result = await this.prisma.team.deleteMany({ where: { id, organizationId } });
     if (result.count === 0) throw new NotFoundError('Team');
   }
-
-  /**
-   * Expands a set of teams to the users who should be paged. Used by the escalation
-   * worker, which cares about people rather than about team structure.
-   */
-  async resolveMembers(organizationId: string, teamIds: string[]): Promise<string[]> {
-    if (teamIds.length === 0) return [];
-
-    const members = await this.prisma.teamMember.findMany({
-      where: { teamId: { in: teamIds }, team: { organizationId } },
-      select: { userId: true },
-      distinct: ['userId'],
-    });
-
-    return members.map((member) => member.userId);
-  }
 }

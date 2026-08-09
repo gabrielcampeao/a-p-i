@@ -243,21 +243,6 @@ export class AlertsService {
   }
 
   /**
-   * Marks an alert resolved at the source ("the disk is no longer full").
-   *
-   * This deliberately does not resolve the incident. A human decides when an incident is
-   * over; monitoring only reports that its own condition cleared, and those are not the
-   * same claim.
-   */
-  async resolveByFingerprint(organizationId: string, fingerprint: string): Promise<number> {
-    const result = await this.prisma.alert.updateMany({
-      where: { organizationId, fingerprint, status: AlertStatus.OPEN },
-      data: { status: AlertStatus.RESOLVED, resolvedAt: new Date() },
-    });
-    return result.count;
-  }
-
-  /**
    * Housekeeping: detach alerts from incidents that have been closed for a long time so
    * the table can be partitioned or archived later without dangling references.
    */

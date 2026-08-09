@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import type { Job } from 'bullmq';
 import { PrismaService } from '../../database/prisma.service';
+import { AppConfigService } from '../../config/app-config.service';
 import { RedisService } from '../../common/redis/redis.service';
 import { MetricsService } from '../../metrics/metrics.service';
 import { OutboxService } from '../../common/events/outbox.service';
@@ -34,6 +35,7 @@ export class OutboxRelayWorker extends BaseWorker {
     private readonly outbox: OutboxService,
     private readonly dispatcher: WebhookDispatcher,
     private readonly queues: QueueService,
+    private readonly config: AppConfigService,
   ) {
     // Concurrency 1: the relay is a sequencer. Several copies of it inside one process
     // would only increase contention on the same rows.
@@ -87,7 +89,9 @@ export class OutboxRelayWorker extends BaseWorker {
         QueueName.WebhookDelivery,
         JobName.DeliverWebhook,
         { deliveryId },
-        { jobId: `deliver:${deliveryId}` },
+        // The attempt budget is configurable because how long to keep retrying a dead
+        // endpoint is an operational judgement, not a constant.
+        { jobId: `deliver:${deliveryId}`, attempts: this.config.webhookMaxAttempts },
       );
     }
 

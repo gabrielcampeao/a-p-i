@@ -564,9 +564,18 @@ async function main(): Promise<void> {
             createdById: admin,
             changelog: 'Initial version.',
             steps: [
-              { title: 'Check the gateway health endpoint', command: 'curl -sf https://api.internal/health' },
-              { title: 'Check recent deployments', description: 'Anything shipped in the last hour is the first suspect.' },
-              { title: 'Check the error rate by route', command: 'sum by (route) (rate(http_requests_total{status=~"5.."}[5m]))' },
+              {
+                title: 'Check the gateway health endpoint',
+                command: 'curl -sf https://api.internal/health',
+              },
+              {
+                title: 'Check recent deployments',
+                description: 'Anything shipped in the last hour is the first suspect.',
+              },
+              {
+                title: 'Check the error rate by route',
+                command: 'sum by (route) (rate(http_requests_total{status=~"5.."}[5m]))',
+              },
             ],
           },
           {
@@ -576,11 +585,26 @@ async function main(): Promise<void> {
             createdById: responder,
             changelog: 'Added database connectivity and rollback steps after INC-4.',
             steps: [
-              { title: 'Check the gateway health endpoint', command: 'curl -sf https://api.internal/health' },
-              { title: 'Check recent deployments', description: 'Anything shipped in the last hour is the first suspect.' },
-              { title: 'Check the error rate by route', command: 'sum by (route) (rate(http_requests_total{status=~"5.."}[5m]))' },
-              { title: 'Check database connectivity from a gateway pod', command: 'kubectl exec deploy/api-gateway -- pg_isready -h $DB_HOST' },
-              { title: 'Roll back the most recent deployment if the correlation is clear', command: 'kubectl rollout undo deploy/api-gateway' },
+              {
+                title: 'Check the gateway health endpoint',
+                command: 'curl -sf https://api.internal/health',
+              },
+              {
+                title: 'Check recent deployments',
+                description: 'Anything shipped in the last hour is the first suspect.',
+              },
+              {
+                title: 'Check the error rate by route',
+                command: 'sum by (route) (rate(http_requests_total{status=~"5.."}[5m]))',
+              },
+              {
+                title: 'Check database connectivity from a gateway pod',
+                command: 'kubectl exec deploy/api-gateway -- pg_isready -h $DB_HOST',
+              },
+              {
+                title: 'Roll back the most recent deployment if the correlation is clear',
+                command: 'kubectl rollout undo deploy/api-gateway',
+              },
             ],
           },
           {
@@ -590,11 +614,17 @@ async function main(): Promise<void> {
             createdById: responder,
             changelog: 'Work in progress: add the CDN cache-purge step.',
             steps: [
-              { title: 'Check the gateway health endpoint', command: 'curl -sf https://api.internal/health' },
+              {
+                title: 'Check the gateway health endpoint',
+                command: 'curl -sf https://api.internal/health',
+              },
               { title: 'Check recent deployments' },
               { title: 'Check the error rate by route' },
               { title: 'Check database connectivity from a gateway pod' },
-              { title: 'Purge the CDN cache', description: 'Only if stale error pages are being served.' },
+              {
+                title: 'Purge the CDN cache',
+                description: 'Only if stale error pages are being served.',
+              },
               { title: 'Roll back the most recent deployment if the correlation is clear' },
             ],
           },
@@ -621,7 +651,10 @@ async function main(): Promise<void> {
             steps: [
               { title: 'Confirm the provider status page' },
               { title: 'Check the authorisation success rate by issuing region' },
-              { title: 'Enable the secondary provider for the affected region', command: 'flagctl set payments.secondary_provider=true --region eu' },
+              {
+                title: 'Enable the secondary provider for the affected region',
+                command: 'flagctl set payments.secondary_provider=true --region eu',
+              },
               { title: 'Announce degraded capture times in the status page' },
               { title: 'Reconcile pending authorisations once the primary recovers' },
             ],
@@ -654,7 +687,8 @@ async function main(): Promise<void> {
         'explicitly in the production manifest.',
       actionItems: [
         {
-          description: 'Validate required configuration at process start and refuse to boot without it',
+          description:
+            'Validate required configuration at process start and refuse to boot without it',
           owner: 'Platform Engineering',
           status: 'done',
         },

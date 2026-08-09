@@ -12,7 +12,7 @@ export const REQUEST_ID_HEADER = 'x-request-id';
  */
 const SAFE_REQUEST_ID = /^[A-Za-z0-9_-]{8,64}$/;
 
-export function normalizeRequestId(candidate: unknown): string {
+function normalizeRequestId(candidate: unknown): string {
   return typeof candidate === 'string' && SAFE_REQUEST_ID.test(candidate)
     ? candidate
     : randomUUID();

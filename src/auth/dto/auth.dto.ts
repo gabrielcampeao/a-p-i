@@ -17,21 +17,13 @@ const normalizeEmail = ({ value }: { value: unknown }) =>
 const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
 
 /**
- * Password policy: length over composition rules.
+ * Password policy: length over composition.
  *
- * NIST SP 800-63B deprecated forced symbol-and-digit mixes because they push users
- * towards "Password1!" and a sticky note. A 12-character minimum with a generous ceiling
- * is both stronger and less annoying. The 128-character cap is a denial-of-service guard:
- * Argon2 cost scales with input, so unbounded input is a free CPU-burning primitive.
+ * NIST SP 800-63B deprecated forced symbol-and-digit mixes because they push people
+ * towards "Password1!" and a sticky note. A 12-character minimum is both stronger and
+ * less annoying. The 128-character ceiling is a denial-of-service guard: Argon2 cost
+ * scales with input, so unbounded input is a free CPU-burning primitive.
  */
-export class PasswordField {
-  @ApiProperty({ minLength: 12, maxLength: 128, example: 'correct-horse-battery-staple' })
-  @IsString()
-  @MinLength(12, { message: 'password must be at least 12 characters' })
-  @MaxLength(128)
-  password!: string;
-}
-
 export class RegisterDto {
   @ApiProperty({ example: 'owner@acme.local' })
   @IsEmail()
