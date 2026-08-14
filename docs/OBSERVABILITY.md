@@ -91,6 +91,17 @@ containing an incident id creates one time series per incident and eventually ta
 scrape down. Unmatched paths are bucketed as `unmatched`, so a scanner probing random URLs
 cannot blow up cardinality either.
 
+These are recorded by middleware rather than by an interceptor, which matters more than it
+sounds. Guards run before interceptors, so an interceptor never sees a request rejected by
+authentication — every 401 would be missing from the request counter, which is exactly the
+traffic you most want during an incident. Unmatched paths never reach an interceptor
+either, so 404s would be invisible too.
+
+Measurement is taken on the response's `finish` event rather than when the handler
+returns, because Nest applies the route's status code after interceptors complete: reading
+it any earlier reports 200 for every 201 and 204. Errors are counted separately by the
+exception filter, which is the only place that knows the machine-readable error code.
+
 ### Domain
 
 ```

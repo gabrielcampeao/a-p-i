@@ -9,6 +9,8 @@ import {
 import type { Request, Response } from 'express';
 import { AppError, ErrorCode, type ErrorCodeValue } from '../errors/app-error';
 import { RequestContextStore } from '../context/request-context';
+import { routeTemplate } from '../http/route-template';
+import { MetricsService } from '../../metrics/metrics.service';
 import {
   isForeignKeyViolation,
   isRecordNotFound,
@@ -60,6 +62,8 @@ const STATUS_ERROR_CODES: Readonly<Record<number, ErrorCodeValue>> = {
 export class AllExceptionsFilter implements ExceptionFilter {
   private readonly logger = new Logger('ExceptionFilter');
 
+  constructor(private readonly metrics: MetricsService) {}
+
   catch(exception: unknown, host: ArgumentsHost): void {
     const http = host.switchToHttp();
     const response = http.getResponse<Response>();
@@ -77,6 +81,14 @@ export class AllExceptionsFilter implements ExceptionFilter {
     if (normalized.details) body.details = normalized.details;
 
     this.log(exception, normalized, request);
+
+    // Counted here rather than in the metrics interceptor: this is the only place that
+    // knows the machine-readable code, which is the label an operator actually filters on.
+    this.metrics.httpErrors.inc({
+      route: routeTemplate(request),
+      status: String(normalized.status),
+      code: normalized.code,
+    });
 
     if (response.headersSent) return;
     response.status(normalized.status).json(body);

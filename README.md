@@ -245,7 +245,7 @@ The full list, with defaults and explanations, is in [`.env.example`](.env.examp
 
 ## Database
 
-21 tables. Every table holding customer data carries `organization_id`, and every index
+26 tables. Every table holding customer data carries `organization_id`, and every index
 supporting a list query leads with it.
 
 ```

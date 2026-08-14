@@ -1,6 +1,6 @@
 # Database
 
-PostgreSQL 16. 21 tables, managed with Prisma Migrate. The schema is
+PostgreSQL 16. 26 tables and 15 enums, managed with Prisma Migrate. The schema is
 [`prisma/schema.prisma`](../prisma/schema.prisma); the migrations are the source of truth
 for what is actually in a database.
 

@@ -11,7 +11,7 @@ import { AppConfigService } from './config/app-config.service';
 import { appRoleFromEnv } from './config/app-role';
 import { DatabaseModule } from './database/database.module';
 import { MetricsModule } from './metrics/metrics.module';
-import { HttpMetricsInterceptor } from './metrics/http-metrics.interceptor';
+import { HttpMetricsMiddleware } from './metrics/http-metrics.middleware';
 import { CommonModule } from './common/common.module';
 import { buildLoggerParams } from './common/logging/logger.config';
 import { RequestContextMiddleware } from './common/middleware/request-context.middleware';
@@ -88,14 +88,14 @@ function workerModules(): DynamicModule[] | never[] {
     { provide: APP_GUARD, useClass: AuthenticationGuard },
     { provide: APP_GUARD, useClass: RateLimitGuard },
     { provide: APP_GUARD, useClass: PermissionsGuard },
-    { provide: APP_INTERCEPTOR, useClass: HttpMetricsInterceptor },
     { provide: APP_INTERCEPTOR, useClass: IdempotencyInterceptor },
   ],
 })
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer): void {
-    // Runs before the guards, so every log line and error - including an authentication
-    // failure - carries a request id.
-    consumer.apply(RequestContextMiddleware).forRoutes('*path');
+    // Both run before the guards. That ordering is what gives an authentication failure a
+    // request id, and what makes 401s and 404s visible in the request metrics at all -
+    // neither ever reaches an interceptor.
+    consumer.apply(RequestContextMiddleware, HttpMetricsMiddleware).forRoutes('*path');
   }
 }

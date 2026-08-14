@@ -140,4 +140,29 @@ describe('AppModule', () => {
     const response = await http().get('/metrics').expect(200);
     expect(response.text).toContain('sentinelops_http_requests_total');
   });
+
+  it('records the status the client actually received, not the framework default', async () => {
+    // Interceptors run before Nest applies the route status code, so a naive
+    // implementation reports 200 for every 401 and 404. Measurement is deferred to the
+    // response `finish` event precisely to avoid that, and this is what proves it.
+    await http().get('/v1/incidents').expect(401);
+    await http().get('/v1/definitely-not-a-route').expect(404);
+
+    const metrics = (await http().get('/metrics').expect(200)).text;
+
+    expect(metrics).toMatch(/sentinelops_http_requests_total\{[^}]*status="401"[^}]*\} [1-9]/);
+    expect(metrics).toMatch(/sentinelops_http_requests_total\{[^}]*status="404"[^}]*\} [1-9]/);
+    // And the error counter carries the machine-readable code, which only the exception
+    // filter knows.
+    expect(metrics).toMatch(/sentinelops_http_errors_total\{[^}]*code="UNAUTHENTICATED"[^}]*\}/);
+  });
+
+  it('labels metrics with the route template, never the resolved path', async () => {
+    // A label containing an id creates one time series per incident and eventually takes
+    // the scrape down.
+    await http().get('/v1/incidents/11111111-1111-4111-8111-111111111111').expect(401);
+
+    const metrics = (await http().get('/metrics').expect(200)).text;
+    expect(metrics).not.toContain('11111111-1111-4111-8111-111111111111');
+  });
 });

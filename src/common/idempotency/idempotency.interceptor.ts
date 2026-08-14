@@ -14,6 +14,7 @@ import { AppConfigService } from '../../config/app-config.service';
 import { isUniqueViolation } from '../../database/prisma-errors';
 import type { Principal } from '../../auth/principal';
 import { canonicalJson, sha256 } from '../crypto/crypto.util';
+import { routeTemplate } from '../http/route-template';
 import { BadRequestError, ConflictError, ErrorCode, UnprocessableError } from '../errors/app-error';
 
 export const IDEMPOTENT_KEY = 'idempotency:enabled';
@@ -78,11 +79,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
     const organizationId = request.principal?.organizationId;
     if (!organizationId) return next.handle();
 
-    // The route template, not the resolved path: two requests to the same endpoint with
-    // different ids must share one idempotency namespace. Express types `route` as any,
-    // so it is narrowed here rather than trusted.
-    const route = (request.route as { path?: string } | undefined)?.path;
-    const endpoint = `${request.method} ${route ?? request.path}`;
+    const endpoint = `${request.method} ${routeTemplate(request)}`;
     const requestHash = sha256(canonicalJson(request.body));
 
     return from(this.begin({ organizationId, endpoint, key: rawKey, requestHash })).pipe(
@@ -96,7 +93,12 @@ export class IdempotencyInterceptor implements NestInterceptor {
         return next.handle().pipe(
           tap({
             next: (body) => {
-              void this.complete(outcome.id, response.statusCode, body);
+              // Deferred to `finish` because interceptors run before Nest applies the
+              // route's status code: reading response.statusCode here would record 200
+              // for a 201, and the replay would then answer 200 as well.
+              response.once('finish', () => {
+                void this.complete(outcome.id, response.statusCode, body);
+              });
             },
             // A failed attempt must not poison the key: releasing the row lets the client
             // retry the same key and actually succeed.
