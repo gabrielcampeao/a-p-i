@@ -102,6 +102,20 @@ describe('AppModule', () => {
     expect(JSON.stringify(response.body.details)).toContain('role');
   });
 
+  it('no longer exposes the global queue-depth endpoint', async () => {
+    // Removed rather than scoped: BullMQ counters are per queue, not per tenant, so any
+    // ADMIN could infer every other customer's operational volume from them. A 404 here
+    // (rather than the 401 every live protected route returns) is what proves the route
+    // is gone, not merely guarded.
+    const response = await http().get('/v1/jobs/queues');
+
+    expect(response.status).toBe(404);
+    expect(response.body.code).toBe('RESOURCE_NOT_FOUND');
+
+    // The tenant-scoped dead-letter routes on the same controller are untouched.
+    await http().get('/v1/jobs/failed').expect(401);
+  });
+
   it('returns 404 for an unmatched path, in the standard error shape', async () => {
     const response = await http().get('/v1/not-a-real-resource').expect(404);
     expect(response.body).toMatchObject({ statusCode: 404, code: 'RESOURCE_NOT_FOUND' });

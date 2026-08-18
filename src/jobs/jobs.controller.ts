@@ -20,8 +20,6 @@ import { Permission } from '../auth/rbac/permissions';
 import { AuditAction } from '../audit/audit-actions';
 import { AuditService } from '../audit/audit.service';
 import { DeadLetterService } from './dead-letter.service';
-import { ALL_QUEUES } from './queue-names';
-import { QueueService } from './queue.service';
 
 export class ListFailedJobsQueryDto extends CursorPaginationQuery {
   @ApiPropertyOptional({ enum: FailedJobStatus })
@@ -43,6 +41,12 @@ export class ListFailedJobsQueryDto extends CursorPaginationQuery {
  * and nothing else. Platform-level jobs - the outbox relay, maintenance sweeps - carry no
  * organization id and are therefore invisible here; they belong on the operator's
  * dashboard, not in a customer-facing API.
+ *
+ * Queue depth is deliberately absent. BullMQ counters are per queue, not per tenant, so
+ * exposing them here would have let any ADMIN infer the operational volume of every other
+ * customer on the deployment. The same numbers remain available to operators as
+ * sentinelops_queue_depth on /metrics, which is an authenticated operator surface rather
+ * than a customer-facing one.
  */
 @ApiTags('Jobs')
 @ApiBearerAuth()
@@ -50,7 +54,6 @@ export class ListFailedJobsQueryDto extends CursorPaginationQuery {
 export class JobsController {
   constructor(
     private readonly deadLetters: DeadLetterService,
-    private readonly queues: QueueService,
     private readonly audit: AuditService,
   ) {}
 
@@ -123,23 +126,5 @@ export class JobsController {
       resourceId: id,
       actor: user,
     });
-  }
-
-  @Get('queues')
-  @RequirePermissions(Permission.JobRead)
-  @ApiOperation({
-    summary: 'Queue depth by state',
-    description: 'The same numbers exposed as sentinelops_queue_depth on /metrics.',
-  })
-  async queueDepth() {
-    await this.queues.refreshDepthMetrics();
-    return Promise.all(
-      ALL_QUEUES.map(async (name) => ({
-        queue: name,
-        counts: await this.queues
-          .queue(name)
-          .getJobCounts('waiting', 'active', 'delayed', 'failed'),
-      })),
-    );
   }
 }
