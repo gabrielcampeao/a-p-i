@@ -149,4 +149,11 @@ export class AppConfigService {
   get swaggerEnabled(): boolean {
     return this.get('SWAGGER_ENABLED');
   }
+  /**
+   * Bearer token guarding /docs. Kept separate from the metrics token so that handing a
+   * scrape credential to a monitoring system does not also hand over the API schema.
+   */
+  get docsToken(): string | undefined {
+    return this.get('DOCS_TOKEN') || undefined;
+  }
 }

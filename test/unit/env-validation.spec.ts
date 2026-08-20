@@ -71,6 +71,10 @@ describe('environment validation', () => {
       ...valid,
       NODE_ENV: 'production',
       CORS_ORIGINS: 'https://app.example.com',
+      // The operator surfaces are off by default in these fixtures so that each test
+      // exercises one rule at a time; they have their own describe block below.
+      METRICS_ENABLED: 'false',
+      SWAGGER_ENABLED: 'false',
     };
 
     it('accepts a properly configured production environment', () => {
@@ -104,6 +108,107 @@ describe('environment validation', () => {
       expect(() => validateEnv({ ...production, ALLOW_PRIVATE_WEBHOOK_TARGETS: 'true' })).toThrow(
         /SSRF/,
       );
+    });
+
+    describe('operator surfaces fail closed', () => {
+      // The audited defect: METRICS_TOKEN and DOCS_TOKEN were optional with no production
+      // check, so a deploy that set only the variables the README marks as required came
+      // up with /metrics and /docs publicly readable.
+      const token = (suffix: string) => `an-operator-token-long-enough-to-be-real-${suffix}`;
+
+      it('refuses to boot with metrics enabled and no METRICS_TOKEN', () => {
+        expect(() =>
+          validateEnv({ ...production, METRICS_ENABLED: 'true', SWAGGER_ENABLED: 'false' }),
+        ).toThrow(/METRICS_TOKEN is required in production/);
+      });
+
+      it('boots with metrics enabled and a token configured', () => {
+        expect(() =>
+          validateEnv({
+            ...production,
+            METRICS_ENABLED: 'true',
+            METRICS_TOKEN: token('metrics'),
+            SWAGGER_ENABLED: 'false',
+          }),
+        ).not.toThrow();
+      });
+
+      it('boots with metrics switched off and no token', () => {
+        // Turning the surface off is a legitimate alternative to protecting it.
+        expect(() =>
+          validateEnv({ ...production, METRICS_ENABLED: 'false', SWAGGER_ENABLED: 'false' }),
+        ).not.toThrow();
+      });
+
+      it('refuses to boot with Swagger enabled and no DOCS_TOKEN', () => {
+        expect(() =>
+          validateEnv({ ...production, METRICS_ENABLED: 'false', SWAGGER_ENABLED: 'true' }),
+        ).toThrow(/DOCS_TOKEN is required in production/);
+      });
+
+      it('boots with Swagger enabled and a docs token configured', () => {
+        expect(() =>
+          validateEnv({
+            ...production,
+            METRICS_ENABLED: 'false',
+            SWAGGER_ENABLED: 'true',
+            DOCS_TOKEN: token('docs'),
+          }),
+        ).not.toThrow();
+      });
+
+      it('reports both surfaces at once when both are unprotected', () => {
+        const attempt = () =>
+          validateEnv({ ...production, METRICS_ENABLED: 'true', SWAGGER_ENABLED: 'true' });
+
+        expect(attempt).toThrow(/METRICS_TOKEN/);
+        expect(attempt).toThrow(/DOCS_TOKEN/);
+      });
+
+      it('rejects a token short enough to guess', () => {
+        // A weak token is worse than none: it looks like protection.
+        expect(() => validateEnv({ ...valid, METRICS_TOKEN: 'short-token' })).toThrow(
+          /at least 32 characters/,
+        );
+      });
+
+      it('rejects a token that still contains a placeholder', () => {
+        expect(() =>
+          validateEnv({
+            ...production,
+            METRICS_ENABLED: 'true',
+            SWAGGER_ENABLED: 'false',
+            METRICS_TOKEN: 'dev-only-metrics-token-change-me-0123456789',
+          }),
+        ).toThrow(/development placeholder/);
+      });
+
+      it('rejects an operator token that reuses a signing secret', () => {
+        // A bearer token is handed to a scraper and travels far more widely than a
+        // signing key should.
+        expect(() => validateEnv({ ...valid, METRICS_TOKEN: valid.JWT_SECRET })).toThrow(
+          /must not reuse a signing secret/,
+        );
+      });
+
+      it('rejects the same token guarding both surfaces', () => {
+        expect(() =>
+          validateEnv({ ...valid, METRICS_TOKEN: token('same'), DOCS_TOKEN: token('same') }),
+        ).toThrow(/DOCS_TOKEN must differ/);
+      });
+
+      it('treats an empty token as unset rather than as the empty token', () => {
+        expect(
+          validateEnv({ ...valid, METRICS_TOKEN: '', DOCS_TOKEN: '' }).METRICS_TOKEN,
+        ).toBeUndefined();
+      });
+
+      it('leaves development free of both requirements', () => {
+        // The convenience that makes the surfaces usable locally is preserved.
+        const env = validateEnv({ ...valid, METRICS_ENABLED: 'true', SWAGGER_ENABLED: 'true' });
+        expect(env.METRICS_TOKEN).toBeUndefined();
+        expect(env.DOCS_TOKEN).toBeUndefined();
+      });
     });
 
     it('applies none of these checks outside production', () => {

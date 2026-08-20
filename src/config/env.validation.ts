@@ -27,6 +27,19 @@ const urlWithScheme = (label: string, scheme: string) =>
  */
 const secret = (label: string) => z.string().min(32, `${label} must be at least 32 characters`);
 
+/**
+ * Bearer token guarding an operator surface (/metrics, /docs). Optional, because those
+ * surfaces are unauthenticated conveniences in development - but never weak: a token
+ * short enough to guess is worse than none, because it looks like protection.
+ */
+const operatorToken = (label: string) =>
+  z
+    .string()
+    .min(32, `${label} must be at least 32 characters when set`)
+    .optional()
+    // An empty string in a .env file means "not configured", not "the empty token".
+    .or(z.literal('').transform(() => undefined));
+
 export const envSchema = z
   .object({
     NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -70,8 +83,9 @@ export const envSchema = z
       .default('info'),
     LOG_PRETTY: bool(false),
     METRICS_ENABLED: bool(true),
-    METRICS_TOKEN: z.string().optional(),
+    METRICS_TOKEN: operatorToken('METRICS_TOKEN'),
     SWAGGER_ENABLED: bool(true),
+    DOCS_TOKEN: operatorToken('DOCS_TOKEN'),
   })
   .superRefine((env, ctx) => {
     const reject = (path: string, message: string) =>
@@ -84,19 +98,51 @@ export const envSchema = z
       reject('JWT_SECRET', 'JWT_SECRET, JWT_REFRESH_SECRET and WEBHOOK_SIGNING_SECRET must differ');
     }
 
+    // Operator tokens must not be a signing key wearing a different name: a bearer token
+    // is handed to a scraper and travels far more widely than a signing key should.
+    const reused = [env.METRICS_TOKEN, env.DOCS_TOKEN].filter(
+      (token): token is string => typeof token === 'string' && secrets.includes(token),
+    );
+    if (reused.length > 0) {
+      reject('METRICS_TOKEN', 'METRICS_TOKEN and DOCS_TOKEN must not reuse a signing secret');
+    }
+    if (env.METRICS_TOKEN && env.METRICS_TOKEN === env.DOCS_TOKEN) {
+      reject('DOCS_TOKEN', 'DOCS_TOKEN must differ from METRICS_TOKEN');
+    }
+
     if (env.NODE_ENV !== 'production') return;
 
     // These checks only matter where a weak default is actually reachable by a user, so
     // they are scoped to production rather than blocking developers from booting.
-    const placeholders: ReadonlyArray<readonly [string, string]> = [
+    const placeholders: ReadonlyArray<readonly [string, string | undefined]> = [
       ['JWT_SECRET', env.JWT_SECRET],
       ['JWT_REFRESH_SECRET', env.JWT_REFRESH_SECRET],
       ['WEBHOOK_SIGNING_SECRET', env.WEBHOOK_SIGNING_SECRET],
+      ['METRICS_TOKEN', env.METRICS_TOKEN],
+      ['DOCS_TOKEN', env.DOCS_TOKEN],
     ];
     for (const [name, value] of placeholders) {
-      if (/dev-only|change-?me|placeholder|example/i.test(value)) {
+      if (value && /dev-only|change-?me|placeholder|example/i.test(value)) {
         reject(name, `${name} still contains a development placeholder`);
       }
+    }
+
+    // Fail closed on the operator surfaces. Leaving these optional in production is how
+    // /metrics and /docs end up publicly readable on a deployment that set only the
+    // variables the README marks as required.
+    if (env.METRICS_ENABLED && !env.METRICS_TOKEN) {
+      reject(
+        'METRICS_TOKEN',
+        'METRICS_TOKEN is required in production when METRICS_ENABLED is true. ' +
+          'Generate one with: openssl rand -base64 48 (or set METRICS_ENABLED=false)',
+      );
+    }
+    if (env.SWAGGER_ENABLED && !env.DOCS_TOKEN) {
+      reject(
+        'DOCS_TOKEN',
+        'DOCS_TOKEN is required in production when SWAGGER_ENABLED is true. ' +
+          'Generate one with: openssl rand -base64 48 (or set SWAGGER_ENABLED=false)',
+      );
     }
 
     if (env.CORS_ORIGINS.trim() === '*') {

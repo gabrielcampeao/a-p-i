@@ -177,3 +177,23 @@ jobs:
             exit 1
           fi
           grep -q "development placeholder" /tmp/boot.log
+
+      - name: Verify the image refuses unprotected operator surfaces in production
+        run: |
+          # Real-looking secrets, but no METRICS_TOKEN or DOCS_TOKEN. Both /metrics and
+          # /docs default to enabled, so the process must refuse to start rather than
+          # expose either one without authentication.
+          if docker run --rm \
+            -e NODE_ENV=production \
+            -e DATABASE_URL=postgresql://u:p@db.internal:5432/db \
+            -e REDIS_URL=redis://redis.internal:6379 \
+            -e CORS_ORIGINS=https://app.example.com \
+            -e JWT_SECRET=Q1hK3mZp8vRt6wYs2bNc9fJd5gLq7aUe0iOz4xTv \
+            -e JWT_REFRESH_SECRET=Zt7yWq2nRb5vKc8mJf3dLp6sXa9gHe1uOi4zTx0V \
+            -e WEBHOOK_SIGNING_SECRET=Mk4pTz9sVb2nQc7yJd5wLr8fGa3hXe6uOi1zRt0B \
+            sentinelops:ci node dist/main.js 2>&1 | tee /tmp/boot-surfaces.log; then
+            echo "Expected the application to refuse unprotected /metrics and /docs"
+            exit 1
+          fi
+          grep -q "METRICS_TOKEN is required in production" /tmp/boot-surfaces.log
+          grep -q "DOCS_TOKEN is required in production" /tmp/boot-surfaces.log

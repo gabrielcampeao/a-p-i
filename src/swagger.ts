@@ -71,14 +71,30 @@ export function buildOpenApiConfig(): Omit<OpenAPIObject, 'paths'> {
 }
 
 export function setupSwagger(app: INestApplication, config: AppConfigService): void {
-  // Even when enabled in production, the schema is a map of the attack surface. Requiring
-  // the metrics token keeps it from being a free reconnaissance document.
-  if (config.isProduction && config.metricsToken) {
-    const token = config.metricsToken;
+  const token = config.docsToken;
+
+  // Fail closed. Configuration validation already refuses to boot a production process
+  // with Swagger enabled and no DOCS_TOKEN; throwing here as well means a future change
+  // to that validation cannot quietly publish the schema. Crashing at startup is the
+  // correct outcome - a silently public API map is worse than a failed deploy.
+  if (config.isProduction && !token) {
+    throw new Error(
+      'Refusing to serve API documentation in production without DOCS_TOKEN. ' +
+        'Set DOCS_TOKEN, or disable documentation with SWAGGER_ENABLED=false.',
+    );
+  }
+
+  // Registered whenever a token is configured, in any environment, so the protected path
+  // is the one exercised in development too rather than a production-only code path that
+  // nobody ever runs before it matters.
+  if (token) {
     app.use('/docs', (req: Request, res: Response, next: NextFunction) => {
       const presented = String(req.headers.authorization ?? '').replace(/^Bearer\s+/i, '');
       if (!safeEqual(presented, token)) {
-        res.status(401).json({ statusCode: 401, code: 'UNAUTHENTICATED', message: 'Unauthorized' });
+        res
+          .status(401)
+          .set('WWW-Authenticate', 'Bearer realm="SentinelOps docs"')
+          .json({ statusCode: 401, code: 'UNAUTHENTICATED', message: 'Unauthorized' });
         return;
       }
       next();
