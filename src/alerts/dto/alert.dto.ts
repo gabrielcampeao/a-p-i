@@ -16,7 +16,11 @@ import { CursorPaginationQuery } from '../../common/pagination/pagination.dto';
 export class IngestAlertDto {
   @ApiProperty({
     example: 'prometheus',
-    description: 'Monitoring system that produced the alert.',
+    description:
+      'Monitoring system that produced the alert. Stored verbatim. Recognised values ' +
+      '(prometheus, alertmanager, datadog, grafana, cloudwatch, sentry, newrelic, manual) ' +
+      'are reported individually in metrics; anything else is counted as "other", which ' +
+      'keeps the metric label set finite.',
   })
   @IsString()
   @MinLength(1)

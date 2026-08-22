@@ -17,6 +17,7 @@ import { cursorFilter, decodeCursor, toPage, type Page } from '../common/paginat
 import { isUniqueViolation } from '../database/prisma-errors';
 import { canonicalJson } from '../common/crypto/crypto.util';
 import type { Principal } from '../auth/principal';
+import { toAlertSourceLabel } from './alert-source';
 import { IncidentsService } from '../incidents/incidents.service';
 import type { IngestAlertDto } from './dto/alert.dto';
 
@@ -74,7 +75,10 @@ export class AlertsService {
       });
 
       if (existing) {
-        this.metrics.alertsIngested.inc({ source: dto.source, outcome: 'duplicate' });
+        this.metrics.alertsIngested.inc({
+          source: toAlertSourceLabel(dto.source),
+          outcome: 'duplicate',
+        });
         return {
           alert: existing,
           incidentId: existing.incidentId ?? '',
@@ -99,7 +103,10 @@ export class AlertsService {
         dto,
         openIncident.id,
       );
-      this.metrics.alertsIngested.inc({ source: dto.source, outcome: 'deduplicated' });
+      this.metrics.alertsIngested.inc({
+        source: toAlertSourceLabel(dto.source),
+        outcome: 'deduplicated',
+      });
       return { alert, incidentId: openIncident.id, outcome: 'deduplicated' };
     }
 
@@ -130,7 +137,10 @@ export class AlertsService {
         incident.id,
       );
 
-      this.metrics.alertsIngested.inc({ source: dto.source, outcome: 'created' });
+      this.metrics.alertsIngested.inc({
+        source: toAlertSourceLabel(dto.source),
+        outcome: 'created',
+      });
       return { alert, incidentId: incident.id, outcome: 'created' };
     } catch (error) {
       // Another alert with the same fingerprint won the race and took the dedup key.
@@ -150,7 +160,10 @@ export class AlertsService {
         dto,
         winner.id,
       );
-      this.metrics.alertsIngested.inc({ source: dto.source, outcome: 'deduplicated' });
+      this.metrics.alertsIngested.inc({
+        source: toAlertSourceLabel(dto.source),
+        outcome: 'deduplicated',
+      });
       return { alert, incidentId: winner.id, outcome: 'deduplicated' };
     }
   }

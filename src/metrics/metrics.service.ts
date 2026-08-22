@@ -6,9 +6,11 @@ import { Counter, Gauge, Histogram, Registry, collectDefaultMetrics } from 'prom
  * tests isolated - two application instances in one Jest process would otherwise fight
  * over metric names.
  *
- * Label discipline: every label here has a small, bounded set of values. Route templates
- * are used instead of raw paths, because a label whose value contains an incident id
- * creates one time series per incident and eventually takes the scrape down.
+ * Label discipline: every label here has a small, bounded set of values, and the bound is
+ * enforced rather than assumed. Route templates are used instead of raw paths, because a
+ * label whose value contains an incident id creates one time series per incident and
+ * eventually takes the scrape down. User-supplied values are normalised before they reach
+ * a label - see toAlertSourceLabel for the alert `source` dimension.
  */
 @Injectable()
 export class MetricsService {
@@ -60,7 +62,9 @@ export class MetricsService {
 
   readonly alertsIngested = new Counter({
     name: 'sentinelops_alerts_ingested_total',
-    help: 'Alerts accepted at the ingestion endpoint, by source and deduplication outcome.',
+    help:
+      'Alerts accepted at the ingestion endpoint, by source and deduplication outcome. ' +
+      'The source label is normalised to a bounded set; see src/alerts/alert-source.ts.',
     labelNames: ['source', 'outcome'] as const,
     registers: [this.registry],
   });
