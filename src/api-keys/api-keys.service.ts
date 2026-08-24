@@ -1,10 +1,10 @@
 import { Injectable } from '@nestjs/common';
-import { randomBytes } from 'node:crypto';
 import type { ApiKey } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
-import { generateToken, safeEqual, sha256 } from '../common/crypto/crypto.util';
+import { safeEqual } from '../common/crypto/crypto.util';
 import { BadRequestError, ErrorCode, NotFoundError } from '../common/errors/app-error';
 import { isApiKeyScope } from '../auth/rbac/permissions';
+import { generateApiKey, hashApiKey, parseApiKeyPrefix } from './api-key.format';
 
 export interface PublicApiKey {
   id: string;
@@ -21,8 +21,6 @@ export interface CreatedApiKey extends PublicApiKey {
   /** Returned exactly once. Nothing in the system can recover it afterwards. */
   key: string;
 }
-
-const KEY_PREFIX = 'so';
 
 /**
  * Machine credentials for alert ingestion and automation.
@@ -57,16 +55,14 @@ export class ApiKeysService {
       throw new BadRequestError(ErrorCode.VALIDATION_FAILED, 'An API key needs at least one scope');
     }
 
-    const prefix = `${KEY_PREFIX}_${randomBytes(6).toString('hex')}`;
-    const secret = generateToken(32);
-    const key = `${prefix}_${secret}`;
+    const { key, prefix, keyHash } = generateApiKey();
 
     const record = await this.prisma.apiKey.create({
       data: {
         organizationId: input.organizationId,
         name: input.name,
         prefix,
-        keyHash: sha256(key),
+        keyHash,
         scopes: [...new Set(input.scopes)],
         expiresAt: input.expiresAt ?? null,
         createdById: input.createdById,
@@ -101,19 +97,13 @@ export class ApiKeysService {
    * attacker which of their guesses named a real key.
    */
   async authenticate(rawKey: string): Promise<ApiKey | null> {
-    // Split on the first two separators only. The secret is base64url, which legitimately
-    // contains underscores, so splitting on every one of them would reject most keys.
-    const firstSeparator = rawKey.indexOf('_');
-    const secondSeparator = rawKey.indexOf('_', firstSeparator + 1);
-    if (firstSeparator === -1 || secondSeparator === -1) return null;
-    if (rawKey.slice(0, firstSeparator) !== KEY_PREFIX) return null;
-    if (secondSeparator === rawKey.length - 1) return null;
+    const prefix = parseApiKeyPrefix(rawKey);
+    if (!prefix) return null;
 
-    const prefix = rawKey.slice(0, secondSeparator);
     const record = await this.prisma.apiKey.findUnique({ where: { prefix } });
     if (!record) return null;
 
-    if (!safeEqual(record.keyHash, sha256(rawKey))) return null;
+    if (!safeEqual(record.keyHash, hashApiKey(rawKey))) return null;
     if (record.revokedAt) return null;
     if (record.expiresAt && record.expiresAt.getTime() <= Date.now()) return null;
 

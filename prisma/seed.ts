@@ -11,7 +11,7 @@
  * against a real database - see the production guard below.
  */
 import 'dotenv/config';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { hash } from '@node-rs/argon2';
 import { PrismaPg } from '@prisma/adapter-pg';
 import {
@@ -28,6 +28,8 @@ import {
   ServiceTier,
   TimelineEventType,
 } from '@prisma/client';
+import { generateApiKey } from '../src/api-keys/api-key.format';
+import { assertSeedTargetAllowed } from './seed-guard';
 
 const DEMO_PASSWORD = 'sentinelops-demo-2026';
 const ORG_SLUG = 'acme-engineering';
@@ -40,11 +42,18 @@ const hoursAgo = (hours: number) => minutesAgo(hours * 60);
 const daysAgo = (days: number) => hoursAgo(days * 24);
 
 async function main(): Promise<void> {
-  if (process.env.NODE_ENV === 'production') {
-    throw new Error('Refusing to seed demo data into a production database');
-  }
+  // Refuses outright on NODE_ENV=production, and refuses on any non-loopback database
+  // unless SEED_CONFIRM=yes is set. See prisma/seed-guard.ts for why the connection
+  // target is checked rather than only the environment name.
+  const target = assertSeedTargetAllowed({
+    databaseUrl: process.env.DATABASE_URL,
+    nodeEnv: process.env.NODE_ENV,
+    confirm: process.env.SEED_CONFIRM,
+  });
 
-  console.log('Seeding SentinelOps demo data...');
+  console.log(
+    `Seeding SentinelOps demo data into "${target.host || 'unix socket'}" (${target.kind})...`,
+  );
 
   // Idempotent: re-running the seed rebuilds the demo organization from scratch rather
   // than accumulating duplicates. Cascades take the rest of the tree with it.
@@ -712,16 +721,17 @@ async function main(): Promise<void> {
 
   // --- API key -------------------------------------------------------------
 
-  // A fixed demo key so the ingestion endpoint can be exercised straight after seeding.
-  // Safe to commit precisely because it only ever exists in a local demo database, and
-  // the seed refuses to run with NODE_ENV=production.
-  const demoApiKey = 'so_5e6564656d6f_sentinelops-demo-ingestion-key-0001';
+  // Generated fresh on every run rather than committed. A key whose value lives in the
+  // repository is a working credential for anybody who has read it, and the previous
+  // fixed key would have been planted verbatim in whatever database the seed reached.
+  // Only the hash is stored; the raw key is printed once, below.
+  const demoKey = generateApiKey();
   await prisma.apiKey.create({
     data: {
       organizationId: organization.id,
       name: 'prometheus (demo)',
-      prefix: 'so_5e6564656d6f',
-      keyHash: createHash('sha256').update(demoApiKey, 'utf8').digest('hex'),
+      prefix: demoKey.prefix,
+      keyHash: demoKey.keyHash,
       scopes: ['alerts:ingest', 'services:read'],
       createdById: admin,
     },
@@ -820,11 +830,15 @@ SentinelOps demo data ready.
     curl -s localhost:3000/v1/auth/login -H 'content-type: application/json' \\
       -d '{"email":"responder@acme.local","password":"${DEMO_PASSWORD}"}'
 
-  Ingest an alert with the demo API key:
+  DEMO API KEY - shown once, regenerated on every seed run:
+
+    ${demoKey.key}
+
+  Ingest an alert with it:
 
     curl -s localhost:3000/v1/alerts \
       -H 'content-type: application/json' \
-      -H 'x-api-key: ${demoApiKey}' \
+      -H 'x-api-key: ${demoKey.key}' \
       -d '{"source":"prometheus","externalId":"demo-1","serviceKey":"api-gateway",
            "severity":"SEV2","title":"Synthetic check failing"}'
 
