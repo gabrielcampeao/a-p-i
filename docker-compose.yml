@@ -1,20 +1,51 @@
-# Local development stack: `docker compose up -d`, then `npm run db:seed`.
+# =============================================================================
+#  LOCAL DEVELOPMENT ONLY - NOT A PRODUCTION DEPLOYMENT
+# =============================================================================
 #
-# The api and worker services run the same image with different roles, which is how the
-# application is meant to be deployed - and running it that way locally means a bug in
-# the split is found here rather than in production.
+#  This stack runs the API with development settings that are deliberately unsafe
+#  outside a developer's machine:
+#
+#    NODE_ENV=development            disables the production configuration guards
+#    CORS_ORIGINS=*                  accepts requests from any origin
+#    ALLOW_PRIVATE_WEBHOOK_TARGETS   disables SSRF protection for local receivers
+#
+#  Do not deploy this file. To run SentinelOps for real, build the image and supply
+#  configuration from your platform's secret store - see the Deployment section of
+#  the README. With NODE_ENV=production the application refuses to start on any of
+#  the settings above, which is the backstop if this file is ever misused.
+#
+#  No secret is written in this file. Every sensitive value is read from the
+#  environment with the `:?` form, so Compose fails with a named error rather than
+#  falling back to a value that would then be a publicly known credential.
+#
+#  Setup:  cp .env.example .env  &&  docker compose up -d
+#          (Compose reads .env from this directory automatically.)
+# =============================================================================
 
 name: sentinelops
+
+# Anchored so the api and worker services cannot drift apart - they must share the
+# same secrets or tokens minted by one would be rejected by the other.
+x-app-secrets: &app-secrets
+  JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set - run "cp .env.example .env" first}
+  JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?JWT_REFRESH_SECRET must be set - run "cp .env.example .env" first}
+  WEBHOOK_SIGNING_SECRET: ${WEBHOOK_SIGNING_SECRET:?WEBHOOK_SIGNING_SECRET must be set - run "cp .env.example .env" first}
+  # Optional locally: with NODE_ENV=development the operator surfaces stay open for
+  # convenience. Both become mandatory when NODE_ENV=production.
+  METRICS_TOKEN: ${METRICS_TOKEN:-}
+  DOCS_TOKEN: ${DOCS_TOKEN:-}
+
+x-app-datastores: &app-datastores
+  DATABASE_URL: postgresql://${POSTGRES_USER:-sentinelops}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set - run "cp .env.example .env" first}@postgres:5432/${POSTGRES_DB:-sentinelops}?schema=public
+  REDIS_URL: redis://redis:6379
 
 services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: sentinelops
-      POSTGRES_PASSWORD: sentinelops
-      POSTGRES_DB: sentinelops
-      # Local only. Speeds up the test suite considerably by not waiting on fsync; never
-      # do this where the data matters.
+      POSTGRES_USER: ${POSTGRES_USER:-sentinelops}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set - run "cp .env.example .env" first}
+      POSTGRES_DB: ${POSTGRES_DB:-sentinelops}
       POSTGRES_INITDB_ARGS: '--data-checksums'
     command:
       - postgres
@@ -27,7 +58,8 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U sentinelops -d sentinelops']
+      test:
+        ['CMD-SHELL', 'pg_isready -U ${POSTGRES_USER:-sentinelops} -d ${POSTGRES_DB:-sentinelops}']
       interval: 5s
       timeout: 3s
       retries: 10
@@ -59,7 +91,7 @@ services:
       target: runtime
     command: ['npx', 'prisma', 'migrate', 'deploy']
     environment:
-      DATABASE_URL: postgresql://sentinelops:sentinelops@postgres:5432/sentinelops?schema=public
+      <<: *app-datastores
     depends_on:
       postgres:
         condition: service_healthy
@@ -71,22 +103,17 @@ services:
       target: runtime
     command: ['node', 'dist/main.js']
     environment:
+      <<: [*app-secrets, *app-datastores]
+      # Development settings. Each of these is rejected outright when
+      # NODE_ENV=production, so this stack cannot be promoted by changing one variable.
       NODE_ENV: development
       APP_ROLE: api
       PORT: 3000
-      DATABASE_URL: postgresql://sentinelops:sentinelops@postgres:5432/sentinelops?schema=public
-      REDIS_URL: redis://redis:6379
-      # Local development values. The application refuses to start in production with
-      # anything that still looks like a placeholder.
-      JWT_SECRET: dev-only-access-token-secret-change-me-0123456789
-      JWT_REFRESH_SECRET: dev-only-refresh-token-secret-change-me-0123456789
-      WEBHOOK_SIGNING_SECRET: dev-only-webhook-signing-secret-change-me-0123456789
       CORS_ORIGINS: '*'
+      ALLOW_PRIVATE_WEBHOOK_TARGETS: 'true'
       LOG_LEVEL: debug
       LOG_PRETTY: 'true'
       SWAGGER_ENABLED: 'true'
-      # So a webhook receiver on the host or in another compose service can be reached.
-      ALLOW_PRIVATE_WEBHOOK_TARGETS: 'true'
     ports:
       - '3000:3000'
     depends_on:
@@ -104,13 +131,9 @@ services:
       target: runtime
     command: ['node', 'dist/worker.js']
     environment:
+      <<: [*app-secrets, *app-datastores]
       NODE_ENV: development
       APP_ROLE: worker
-      DATABASE_URL: postgresql://sentinelops:sentinelops@postgres:5432/sentinelops?schema=public
-      REDIS_URL: redis://redis:6379
-      JWT_SECRET: dev-only-access-token-secret-change-me-0123456789
-      JWT_REFRESH_SECRET: dev-only-refresh-token-secret-change-me-0123456789
-      WEBHOOK_SIGNING_SECRET: dev-only-webhook-signing-secret-change-me-0123456789
       LOG_LEVEL: debug
       LOG_PRETTY: 'true'
       ALLOW_PRIVATE_WEBHOOK_TARGETS: 'true'
