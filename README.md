@@ -162,12 +162,25 @@ NestJS 11 rather than 12 is deliberate — see
 
 ```bash
 git clone <repository-url> sentinelops && cd sentinelops
-cp .env.example .env
+cp .env.example .env          # required: compose refuses to start without it
 
 docker compose up -d          # postgres, redis, migrations, api, worker
-docker compose exec api npx prisma migrate deploy   # only if you skipped the migrate service
 npm install && npm run db:seed                      # demo data
 ```
+
+The compose stack reads `.env` for every secret. It contains no secret of its own, so
+`docker compose up` without that file fails immediately with a named variable rather than
+silently starting on credentials that are published in this repository:
+
+```
+error: JWT_SECRET must be set - run "cp .env.example .env" first
+```
+
+> **The compose stack is for local development only.** It sets `NODE_ENV=development`,
+> `CORS_ORIGINS=*` and `ALLOW_PRIVATE_WEBHOOK_TARGETS=true`, each of which the application
+> refuses to start with under `NODE_ENV=production`. To run SentinelOps for real, build the
+> image and supply configuration from your platform's secret store — see
+> [Deployment](#deployment).
 
 The API is on <http://localhost:3000>, documentation on <http://localhost:3000/docs>.
 
@@ -200,6 +213,10 @@ postmortem.
 > These are demo credentials for a local database. The seed refuses to run with
 > `NODE_ENV=production`.
 
+The seed prints a freshly generated **demo API key** on every run. It is not committed
+anywhere and is shown only once — copy it from the seed output if you want to exercise
+alert ingestion.
+
 Try it:
 
 ```bash
@@ -211,7 +228,25 @@ TOKEN=$(curl -s localhost:3000/v1/auth/login \
 curl -s localhost:3000/v1/incidents?activeOnly=true -H "authorization: Bearer $TOKEN"
 ```
 
-Ingest an alert as a machine would — the seed prints a ready-to-use API key.
+### Seeding safely
+
+`npm run db:seed` is destructive: it rebuilds the demo organization and creates accounts
+whose password is printed above. It therefore refuses to run unless the target is safe:
+
+| `DATABASE_URL` points at | Behaviour |
+| --- | --- |
+| `localhost`, `127.0.0.0/8`, `::1`, a unix socket | Seeds normally |
+| Anything else (including `postgres`, `host.docker.internal`, any private IP) | **Refused** unless `SEED_CONFIRM=yes` |
+| Any host, with `NODE_ENV=production` | **Refused unconditionally** |
+
+The check inspects the connection target rather than `NODE_ENV`, because `NODE_ENV` is
+usually set inside the container and not in the shell of whoever runs a maintenance
+command — which is exactly the situation where a mistake would be costly.
+
+```bash
+# disposable remote database, seeded deliberately
+SEED_CONFIRM=yes DATABASE_URL=postgresql://…@staging-db/sentinelops npm run db:seed
+```
 
 ---
 
@@ -231,8 +266,25 @@ Required everywhere:
 | `JWT_REFRESH_SECRET` | ≥32 chars, must differ from `JWT_SECRET` |
 | `WEBHOOK_SIGNING_SECRET` | ≥32 chars, also derives the key that encrypts endpoint secrets |
 
-Production additionally **refuses to start** if any secret still contains a placeholder
-from `.env.example`, if `CORS_ORIGINS` is `*`, if `LOG_PRETTY` is on, or if
+Required in production when the corresponding surface is enabled:
+
+| Variable | Required when | Notes |
+| --- | --- | --- |
+| `METRICS_TOKEN` | `METRICS_ENABLED=true` | Bearer token for `GET /metrics` |
+| `DOCS_TOKEN` | `SWAGGER_ENABLED=true` | Bearer token for `/docs` and `/docs/openapi.json` |
+
+Both are optional in development, where open operator surfaces are a convenience. In
+production they are mandatory and the process **will not start** without them — an
+unauthenticated metrics endpoint or a public API schema is not something that should
+depend on somebody remembering an optional variable. Set `METRICS_ENABLED=false` or
+`SWAGGER_ENABLED=false` if you would rather not expose the surface at all.
+
+Each must be at least 32 characters, must differ from each other, and must not reuse one
+of the signing secrets — a bearer token handed to a scraper travels much further than a
+signing key should.
+
+Production additionally **refuses to start** if any secret or token still contains a
+placeholder from `.env.example`, if `CORS_ORIGINS` is `*`, if `LOG_PRETTY` is on, or if
 `ALLOW_PRIVATE_WEBHOOK_TARGETS` is enabled. Failing to boot is the correct response to a
 configuration that would be quietly insecure.
 
@@ -434,7 +486,13 @@ Every job is idempotent, because at-least-once delivery means they genuinely do 
 Serialisers are explicit allow-lists, so a field that is not named cannot leak; a redaction
 list covers the rest.
 
-**Metrics** at `GET /metrics`, optionally bearer-protected via `METRICS_TOKEN`:
+**Metrics** at `GET /metrics`, served as `text/plain; version=0.0.4` and protected by
+`METRICS_TOKEN` — optional in development, mandatory in production:
+
+```bash
+curl -H "authorization: Bearer $METRICS_TOKEN" localhost:3000/metrics
+```
+
 
 ```
 sentinelops_http_requests_total{method,route,status}
@@ -453,6 +511,11 @@ sentinelops_dependency_up{dependency}
 
 Route labels are templates (`/v1/incidents/:id`), never resolved paths — a label containing
 an incident id creates one time series per incident and eventually takes the scrape down.
+For the same reason the alert `source` label is normalised to a fixed set (`prometheus`,
+`alertmanager`, `datadog`, `grafana`, `cloudwatch`, `sentry`, `newrelic`, `manual`, and
+`other` for everything else). The database keeps the value the integration actually sent;
+only the metric dimension is bounded, so a tenant cannot grow the registry by inventing a
+source per alert.
 
 **Health.** `GET /health/live` checks nothing external: a liveness probe that touches the
 database turns a brief database blip into a rolling restart of every instance.

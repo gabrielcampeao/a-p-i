@@ -74,9 +74,15 @@ production, because log collectors need JSON.
 
 ## Metrics
 
-`GET /metrics`, Prometheus exposition. Set `METRICS_TOKEN` to require
-`Authorization: Bearer <token>`; when `METRICS_ENABLED=false` the endpoint returns 404
-rather than 403, so it does not advertise that it exists.
+`GET /metrics`, Prometheus exposition, served as `text/plain; version=0.0.4` with
+`X-Content-Type-Options: nosniff`. The content type comes from the prom-client registry
+rather than a literal, and it matters: returning a bare string let Express default to
+`text/html`, which made the response a document a browser would render.
+
+`METRICS_TOKEN` requires `Authorization: Bearer <token>`. It is optional in development and
+**mandatory in production** — the process refuses to start with metrics enabled and no
+token. When `METRICS_ENABLED=false` the endpoint returns 404 rather than 403, so it does
+not advertise that it exists.
 
 ### HTTP
 
@@ -108,9 +114,14 @@ exception filter, which is the only place that knows the machine-readable error 
 sentinelops_incidents_active{severity}                  gauge
 sentinelops_incidents_created_total{severity,origin}
 sentinelops_incident_transitions_total{from,to}
-sentinelops_alerts_ingested_total{source,outcome}       outcome: created|deduplicated|duplicate
+sentinelops_alerts_ingested_total{source,outcome}       source normalised to a fixed set
 sentinelops_escalations_total{level}
 ```
+
+`source` is normalised to `prometheus | alertmanager | datadog | grafana | cloudwatch |
+sentry | newrelic | manual | other` before it becomes a label. The raw value stays in the
+database; the label is bounded because it is attacker-controlled and every distinct value
+would otherwise be a permanent time series.
 
 `alerts_ingested_total` is the most informative single metric here. The ratio of
 `deduplicated` to `created` is the deduplication system working; if `created` starts

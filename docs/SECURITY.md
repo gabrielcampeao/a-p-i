@@ -341,6 +341,34 @@ incident and often pasted into a chat channel.
 
 ---
 
+## Operator surfaces
+
+`GET /metrics` and `/docs` are infrastructure, not customer API, and each is guarded by its
+own bearer token (`METRICS_TOKEN`, `DOCS_TOKEN`). Three properties matter:
+
+- **Fail closed at configuration.** With `NODE_ENV=production`, enabling either surface
+  without its token stops the process from starting. Leaving the protection optional was
+  the original defect: a deployment that set only the variables the README marked as
+  required came up with both surfaces publicly readable.
+- **Fail closed at the code.** The metrics handler and `setupSwagger` each refuse to serve
+  in production with no token configured, so a future change to the configuration schema
+  cannot quietly republish them.
+- **Separate credentials.** A scrape token handed to a monitoring system does not also
+  unlock the API schema, and neither may reuse a signing secret.
+
+`/metrics` is served as `text/plain; version=0.0.4` with `nosniff`. Prometheus exposition
+does not escape `<` or `>`, so declaring the response as HTML — which is what Express does
+for a bare string return — made a metric label a potential HTML sink. The content type now
+comes from the prom-client registry itself.
+
+## Metric cardinality as an availability control
+
+Every distinct label value is a time series held in the process for its lifetime, so a
+user-controlled label is an unbounded memory allocation with extra steps. The alert
+`source` is free text from the ingestion endpoint; it is normalised to a fixed set before
+it reaches a label, with everything unrecognised collapsing to `other`. The original value
+is still persisted on `alerts.source`, so nothing is lost for querying.
+
 ## Review findings
 
 A review pass over the finished code found four defects, all fixed and covered by tests.

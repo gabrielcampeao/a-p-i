@@ -22,6 +22,7 @@ const config: Config = {
   restoreMocks: true,
   collectCoverageFrom: [
     'src/**/*.ts',
+    'prisma/seed-guard.ts',
     '!src/**/*.spec.ts',
     '!src/**/*.module.ts',
     '!src/**/index.ts',
@@ -46,6 +47,11 @@ const config: Config = {
       functions: 90,
       lines: 90,
     },
+    // Normalisation is the only thing standing between a tenant and unbounded metric
+    // cardinality, and the seed guard is the only thing standing between a careless
+    // command and a real database.
+    './src/alerts/alert-source.ts': { statements: 100, branches: 100, functions: 100, lines: 100 },
+    './prisma/seed-guard.ts': { statements: 95, branches: 90, functions: 95, lines: 95 },
     './src/webhooks/webhook-signature.ts': {
       statements: 95,
       branches: 90,
