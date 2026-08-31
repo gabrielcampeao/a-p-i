@@ -69,7 +69,8 @@ export function configureApp(app: NestExpressApplication, config: AppConfigServi
 
   app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
 
-  // Lets Nest run onModuleDestroy and onApplicationShutdown on SIGTERM, which drains the
-  // queue workers and closes the database and Redis pools cleanly.
+  // Lets Nest run the shutdown hooks on SIGTERM: workers drain in
+  // beforeApplicationShutdown, then the HTTP server closes, then the database, queues and
+  // Redis close in onApplicationShutdown.
   app.enableShutdownHooks();
 }

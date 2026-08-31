@@ -1,4 +1,4 @@
-import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, type OnApplicationShutdown, type OnModuleInit } from '@nestjs/common';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '@prisma/client';
 import { AppConfigService } from '../config/app-config.service';
@@ -9,7 +9,7 @@ import { AppConfigService } from '../config/app-config.service';
  * engine.
  */
 @Injectable()
-export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
+export class PrismaService extends PrismaClient implements OnModuleInit, OnApplicationShutdown {
   private readonly logger = new Logger(PrismaService.name);
 
   constructor(config: AppConfigService) {
@@ -33,7 +33,13 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
     this.logger.log('Connected to PostgreSQL');
   }
 
-  async onModuleDestroy(): Promise<void> {
+  /**
+   * Disconnects in the last shutdown phase. Nest runs onModuleDestroy first, then
+   * beforeApplicationShutdown (where workers drain), then closes the HTTP server, then
+   * onApplicationShutdown. Disconnecting in onModuleDestroy pulled the pool out from under
+   * in-flight requests and jobs that were still being allowed to finish.
+   */
+  async onApplicationShutdown(): Promise<void> {
     await this.$disconnect();
     this.logger.log('Disconnected from PostgreSQL');
   }

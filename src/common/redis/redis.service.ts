@@ -1,21 +1,62 @@
-import { Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
+import { Injectable, Logger, type OnApplicationShutdown, type OnModuleInit } from '@nestjs/common';
 import { Redis, type RedisOptions } from 'ioredis';
 import { AppConfigService } from '../../config/app-config.service';
+
+/** How long startup waits for Redis before continuing in a degraded state. */
+const READY_TIMEOUT_MS = 5_000;
 
 /**
  * Owns every Redis connection in the process.
  *
  * BullMQ insists on its own connections with blocking commands enabled, and sharing a
  * client between a blocking consumer and ordinary command traffic deadlocks the
- * ordinary traffic. So there are three pools, created lazily and shut down together.
+ * ordinary traffic. So there is one command client plus one connection per queue or
+ * worker, all shut down together.
  */
 @Injectable()
-export class RedisService implements OnModuleDestroy {
+export class RedisService implements OnModuleInit, OnApplicationShutdown {
   private readonly logger = new Logger(RedisService.name);
   private readonly connections: Redis[] = [];
   private commandClient?: Redis;
 
   constructor(private readonly config: AppConfigService) {}
+
+  /**
+   * Opens the command client at startup and waits for it to be ready.
+   *
+   * The client runs with enableOfflineQueue=false so that a request fails fast instead
+   * of hanging on a Redis that is not coming back. The cost of that setting is that a
+   * command sent before the connection is established is rejected outright - and the
+   * client used to be created lazily on first use, so the first rate-limit check after
+   * every restart failed (and therefore failed open) and the first readiness probe
+   * reported Redis as down. Connecting here, before the HTTP server accepts traffic,
+   * removes that window.
+   *
+   * A Redis that is down at boot does not stop the process: readiness reports it, the
+   * rate limiter fails open loudly, and ioredis keeps reconnecting.
+   */
+  async onModuleInit(): Promise<void> {
+    const client = this.client;
+    if (client.status === 'ready') return;
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`not ready after ${READY_TIMEOUT_MS}ms`)),
+          READY_TIMEOUT_MS,
+        );
+        client.once('ready', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      this.logger.log('Connected to Redis');
+    } catch (error) {
+      this.logger.error(
+        `Redis unavailable at startup (${(error as Error).message}); continuing degraded`,
+      );
+    }
+  }
 
   /** General-purpose client for rate limiting, locks and caching. */
   get client(): Redis {
@@ -26,9 +67,15 @@ export class RedisService implements OnModuleDestroy {
   /**
    * A dedicated connection for BullMQ. maxRetriesPerRequest must be null or BullMQ
    * refuses to start: its blocking reads legitimately outlive the default retry budget.
+   * The offline queue stays enabled here, because BullMQ issues commands while its own
+   * connection is still being established.
    */
   createQueueConnection(label: string): Redis {
-    return this.createConnection(label, { maxRetriesPerRequest: null, enableReadyCheck: false });
+    return this.createConnection(label, {
+      maxRetriesPerRequest: null,
+      enableReadyCheck: false,
+      enableOfflineQueue: true,
+    });
   }
 
   private createConnection(label: string, overrides: RedisOptions = {}): Redis {
@@ -59,8 +106,21 @@ export class RedisService implements OnModuleDestroy {
     if (reply !== 'PONG') throw new Error(`Unexpected Redis PING reply: ${reply}`);
   }
 
-  async onModuleDestroy(): Promise<void> {
-    await Promise.allSettled(this.connections.map((connection) => connection.quit()));
+  /**
+   * Closed in the last shutdown phase, not in onModuleDestroy.
+   *
+   * Nest closes an application in the order onModuleDestroy -> beforeApplicationShutdown
+   * -> HTTP server close -> onApplicationShutdown. Quitting connections in the first
+   * phase meant in-flight requests and draining workers lost Redis while still running.
+   * Workers drain in beforeApplicationShutdown; only after that, and after the HTTP
+   * server has stopped, do the connections go.
+   */
+  async onApplicationShutdown(): Promise<void> {
+    await Promise.allSettled(
+      this.connections.map((connection) =>
+        connection.status === 'end' ? Promise.resolve() : connection.quit(),
+      ),
+    );
     this.logger.log('Redis connections closed');
   }
 }

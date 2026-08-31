@@ -1,4 +1,4 @@
-import { Logger, type OnApplicationShutdown, type OnModuleInit } from '@nestjs/common';
+import { Logger, type BeforeApplicationShutdown, type OnModuleInit } from '@nestjs/common';
 import { Worker, type Job, type Processor } from 'bullmq';
 import type { RedisService } from '../../common/redis/redis.service';
 import type { MetricsService } from '../../metrics/metrics.service';
@@ -14,7 +14,7 @@ import type { QueueNameValue } from '../queue-names';
  * Subclasses implement `process` and nothing else. The alternative - each worker wiring
  * its own event handlers - is how one queue quietly ends up without dead-lettering.
  */
-export abstract class BaseWorker implements OnModuleInit, OnApplicationShutdown {
+export abstract class BaseWorker implements OnModuleInit, BeforeApplicationShutdown {
   protected readonly logger: Logger;
   private worker?: Worker;
 
@@ -94,9 +94,11 @@ export abstract class BaseWorker implements OnModuleInit, OnApplicationShutdown 
     this.logger.log(`Worker started with concurrency ${this.concurrency}`);
   }
 
-  async onApplicationShutdown(): Promise<void> {
+  async beforeApplicationShutdown(): Promise<void> {
     // close() waits for active jobs to finish before returning, which is what makes a
-    // rolling deploy safe: no job is abandoned half-done.
+    // rolling deploy safe: no job is abandoned half-done. It runs in this phase, before
+    // any onApplicationShutdown hook, because the jobs still need Postgres, Redis and the
+    // queues - all of which close in onApplicationShutdown.
     await this.worker?.close();
     this.logger.log('Worker stopped');
   }
