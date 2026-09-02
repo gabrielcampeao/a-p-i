@@ -82,16 +82,53 @@ describe('URL safety', () => {
 
       it('classifies a fully expanded address, not only the compressed form', () => {
         expect(classifyBlockedIp('fe80:0:0:0:0:0:0:1')).toContain('link-local');
-        expect(classifyBlockedIp('2001:0db8:0000:0000:0000:0000:0000:0001')).toBeNull();
+        expect(classifyBlockedIp('2606:4700:4700:0000:0000:0000:0000:1111')).toBeNull();
       });
 
       it('expands an address with groups on both sides of the elision', () => {
-        expect(classifyBlockedIp('2001:db8::1')).toBeNull();
+        expect(classifyBlockedIp('2a00:1450::200e')).toBeNull();
         expect(classifyBlockedIp('fd12:3456::7:8')).toContain('unique local');
       });
 
       it('allows an IPv4-mapped public address', () => {
         expect(classifyBlockedIp('::ffff:93.184.216.34')).toBeNull();
+      });
+
+      it.each([
+        // The same loopback address in every spelling. The WHATWG URL parser emits the
+        // hex form, so a check that only understood the dotted one was bypassable.
+        ['::ffff:7f00:1', 'loopback'],
+        ['0:0:0:0:0:ffff:7f00:0001', 'loopback'],
+        ['::FFFF:127.0.0.1', 'loopback'],
+        ['::ffff:a9fe:a9fe', 'link-local'],
+        ['::ffff:a00:1', 'private'],
+        ['::ffff:c0a8:101', 'private'],
+      ])('sees through the IPv4-mapped spelling %s', (address, reason) => {
+        expect(classifyBlockedIp(address)).toContain(reason);
+      });
+
+      it.each([
+        ['::127.0.0.1', 'IPv4-compatible'],
+        ['::7f00:1', 'IPv4-compatible'],
+        ['::a9fe:a9fe', 'IPv4-compatible'],
+        ['64:ff9b::a9fe:a9fe', 'NAT64'],
+        ['64:ff9b:1::1', 'NAT64'],
+        ['2002:7f00:1::', '6to4'],
+        ['2002:a9fe:a9fe::1', '6to4'],
+        ['2001:0:4136:e378:8000:63bf:3fff:fdd2', 'Teredo'],
+        ['fec0::1', 'site-local'],
+        ['2001:db8::1', 'documentation'],
+        ['3fff::1', 'documentation'],
+        ['100::1', 'discard'],
+        ['::2', 'IPv4-compatible'],
+        ['4000::1', 'reserved'],
+        ['fe80::1%25eth0', 'link-local'],
+      ])('blocks the tunnelling or reserved address %s', (address, reason) => {
+        expect(classifyBlockedIp(address)).toContain(reason);
+      });
+
+      it.each([['192.88.99.1'], ['198.19.0.1']])('blocks the special IPv4 range %s', (address) => {
+        expect(classifyBlockedIp(address)).not.toBeNull();
       });
 
       it('refuses an IPv4-mapped form with an out-of-range octet', () => {
@@ -149,6 +186,56 @@ describe('URL safety', () => {
       await expect(assertSafeUrl(candidate)).rejects.toThrow(UnsafeUrlError);
     });
 
+    it.each([
+      // Every one of these is written the way an attacker would put it in a webhook URL.
+      // The URL parser rewrites them before classification, which is exactly the path
+      // that was bypassable.
+      'http://[::ffff:127.0.0.1]/hook',
+      'http://[::ffff:7f00:1]/hook',
+      'http://[::ffff:169.254.169.254]/latest/meta-data/',
+      'http://[0:0:0:0:0:ffff:a9fe:a9fe]/',
+      'http://[::127.0.0.1]/',
+      'http://[64:ff9b::169.254.169.254]/',
+      'http://[2002:a9fe:a9fe::]/',
+      'http://[fec0::1]/',
+      'http://[fe80::1%25eth0]/',
+      'http://[::]/',
+      'http://[0:0:0:0:0:0:0:1]/',
+      // Alternate IPv4 notations, canonicalised by the URL parser to 127.0.0.1 etc.
+      'http://2130706433/',
+      'http://0x7f000001/',
+      'http://0x7f.0.0.1/',
+      'http://017700000001/',
+      'http://0177.0.0.1/',
+      'http://127.1/',
+      'http://0/',
+      'http://169.254.43518/',
+      'http://%31%32%37.0.0.1/',
+      'http://127.0.0.1.:8080/',
+    ])('rejects the encoded or alternate address form %s without resolving', async (candidate) => {
+      const resolve = jest.fn().mockResolvedValue(['93.184.216.34']);
+      await expect(assertSafeUrl(candidate, { resolve })).rejects.toThrow(UnsafeUrlError);
+    });
+
+    it('rejects a trailing-dot localhost and an uppercase metadata hostname', async () => {
+      // A resolver answering with a public address proves the hostname rule caught these,
+      // not the address check.
+      const resolve = jest.fn().mockResolvedValue(['93.184.216.34']);
+      await expect(assertSafeUrl('http://localhost./', { resolve })).rejects.toThrow(
+        UnsafeUrlError,
+      );
+      await expect(assertSafeUrl('http://METADATA.GOOGLE.INTERNAL./', { resolve })).rejects.toThrow(
+        UnsafeUrlError,
+      );
+      expect(resolve).not.toHaveBeenCalled();
+    });
+
+    it('rejects a hostname resolving to an IPv4-mapped loopback in hex form', async () => {
+      await expect(
+        assertSafeUrl('https://rebind.example.com/', { resolve: resolveTo('::ffff:7f00:1') }),
+      ).rejects.toThrow(/blocked address/);
+    });
+
     it('rejects a public hostname that resolves to a private address', async () => {
       // The core attack: the attacker owns evil.example.com and points its A record at
       // the cloud metadata service. Hostname allow-listing alone would not catch this.
@@ -204,17 +291,17 @@ describe('URL safety', () => {
       expect(result.url.port).toBe('9000');
     });
 
-    it('skips resolution entirely for a hostname when private targets are allowed', async () => {
-      // The development escape hatch short-circuits before DNS, so a local receiver that
-      // only resolves through /etc/hosts still works.
-      const resolve = jest.fn();
+    it('still resolves, so the connection can be pinned, when private targets are allowed', async () => {
+      // The escape hatch skips the range checks, not the lookup. An empty address list
+      // used to disable pinning entirely in that mode.
+      const resolve = jest.fn().mockResolvedValue(['172.18.0.4']);
       const result = await assertSafeUrl('http://webhook-receiver:9000/hook', {
         allowPrivateTargets: true,
         resolve,
       });
 
-      expect(result.addresses).toEqual([]);
-      expect(resolve).not.toHaveBeenCalled();
+      expect(result.addresses).toEqual(['172.18.0.4']);
+      expect(resolve).toHaveBeenCalledWith('webhook-receiver');
     });
 
     it('accepts a routable IP literal without performing a lookup', async () => {
