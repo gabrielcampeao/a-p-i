@@ -84,7 +84,9 @@ export class AuthController {
   @ApiBody({ type: RefreshDto })
   @ApiOperation({
     summary: 'Revoke the session chain the refresh token belongs to',
-    description: 'Idempotent: logging out twice, or with a malformed token, still succeeds.',
+    description:
+      'Only revokes a chain owned by the authenticated user. Idempotent: logging out ' +
+      'twice, or with a malformed, expired or foreign token, returns 204 and changes nothing.',
   })
   logout(@Body() dto: RefreshDto, @CurrentUser() user: UserPrincipal): Promise<void> {
     return this.auth.logout(dto.refreshToken, user.organizationId, user.userId);

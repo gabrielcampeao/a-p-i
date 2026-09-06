@@ -189,7 +189,7 @@ export class AuthService {
     });
 
     if (!membership) {
-      await this.sessions.revokeFamily(rotated.family, 'no_membership');
+      await this.sessions.revokeFamily(rotated.userId, rotated.family, 'no_membership');
       throw new UnauthorizedError(
         ErrorCode.NOT_A_MEMBER,
         'Account is no longer in any organization',
@@ -213,21 +213,22 @@ export class AuthService {
   }
 
   /**
-   * Ends the session chain the presented refresh token belongs to. Revoking the family
-   * rather than the single row is what stops a token captured earlier in the chain from
-   * being usable after the user has signed out.
+   * Ends the session chain the presented refresh token belongs to - provided it belongs to
+   * the authenticated caller. Revoking the family rather than the single row is what stops
+   * a token captured earlier in the chain from being usable after the user has signed out.
+   *
+   * Ownership comes from the verified access token (`userId`), not from the refresh token.
+   * A token that is invalid, already revoked or someone else's gets the same 204 as a
+   * real logout and changes nothing; only a real revocation is audited.
    */
   async logout(refreshToken: string, organizationId: string, userId: string): Promise<void> {
-    let family: string;
-    try {
-      family = this.tokens.verifyRefreshToken(refreshToken).fam;
-    } catch {
-      // A malformed token on logout is not worth an error: the caller wanted to be
-      // signed out, and they are.
-      return;
-    }
+    const { outcome, family } = await this.sessions.revokeOwnedFamily(
+      refreshToken,
+      userId,
+      'user_logout',
+    );
+    if (outcome !== 'revoked' || !family) return;
 
-    await this.sessions.revokeFamily(family, 'user_logout');
     await this.audit.record({
       organizationId,
       action: AuditAction.UserLogout,

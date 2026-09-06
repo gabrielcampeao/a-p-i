@@ -83,14 +83,20 @@ export class AuthenticationGuard implements CanActivate {
     // The token asserts a role; the database decides. Re-reading the membership on every
     // request means a demotion or removal takes effect immediately instead of lingering
     // for the remainder of the token's lifetime.
-    const membership = await this.prisma.membership.findUnique({
-      where: { organizationId_userId: { organizationId: claims.org, userId: claims.sub } },
-      select: {
-        role: true,
-        organizationId: true,
-        user: { select: { id: true, email: true, name: true, tokensValidFrom: true } },
-      },
-    });
+    const [membership, session] = await Promise.all([
+      this.prisma.membership.findUnique({
+        where: { organizationId_userId: { organizationId: claims.org, userId: claims.sub } },
+        select: {
+          role: true,
+          organizationId: true,
+          user: { select: { id: true, email: true, name: true, tokensValidFrom: true } },
+        },
+      }),
+      this.prisma.session.findUnique({
+        where: { id: claims.sid },
+        select: { userId: true, revokedAt: true },
+      }),
+    ]);
 
     if (!membership) {
       this.metrics.authFailures.inc({ reason: 'membership_missing' });
@@ -100,9 +106,20 @@ export class AuthenticationGuard implements CanActivate {
       );
     }
 
-    // Password changes and "sign out everywhere" move this timestamp forward, which
-    // invalidates tokens already issued without needing a per-token blocklist. The
-    // second of slack absorbs the truncation of the iat claim to whole seconds.
+    // Every access token is bound to the session that issued it. Checking that session is
+    // what makes logout, "sign out everywhere", password reset and refresh-reuse detection
+    // take effect on access tokens immediately and exactly.
+    //
+    // The tokensValidFrom comparison below cannot do that on its own: iat has whole-second
+    // resolution, and the slack it needs let a token issued in the ~2 seconds before a
+    // revocation outlive it for its full lifetime. Real-database tests caught that.
+    if (!session || session.userId !== claims.sub || session.revokedAt) {
+      this.metrics.authFailures.inc({ reason: 'session_revoked' });
+      throw new UnauthorizedError(ErrorCode.SESSION_REVOKED, 'Session has been revoked');
+    }
+
+    // Kept as a second, independent line: it also covers sessions revoked by a path that
+    // only moves the timestamp. The second of slack absorbs iat truncation.
     const issuedAtMs = claims.iat * 1000;
     if (issuedAtMs + 1000 < membership.user.tokensValidFrom.getTime()) {
       this.metrics.authFailures.inc({ reason: 'token_superseded' });

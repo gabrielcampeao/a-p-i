@@ -5,7 +5,17 @@ import {
   resetRedis,
   type TestContext,
 } from '../helpers/test-app';
-import { createTenant, http, TEST_PASSWORD, type TenantFixture } from '../helpers/fixtures';
+import { JwtService } from '@nestjs/jwt';
+import { SessionService } from '../../src/auth/session.service';
+import { TokenService } from '../../src/auth/token.service';
+import { AppConfigService } from '../../src/config/app-config.service';
+import {
+  addMember,
+  createTenant,
+  http,
+  TEST_PASSWORD,
+  type TenantFixture,
+} from '../helpers/fixtures';
 
 /**
  * Refresh-token rotation and reuse detection.
@@ -136,32 +146,239 @@ describe('Sessions and refresh rotation (integration)', () => {
   });
 
   describe('logout', () => {
-    it('revokes the chain the refresh token belongs to', async () => {
-      await http(context)
+    const logout = (accessToken: string, refreshToken: string) =>
+      http(context)
         .post('/v1/auth/logout')
-        .set('authorization', `Bearer ${tenant.owner.accessToken}`)
-        .send({ refreshToken: tenant.ownerRefreshToken })
-        .expect(204);
+        .set('authorization', `Bearer ${accessToken}`)
+        .send({ refreshToken });
+
+    const login = async (email: string, slug: string) => {
+      const response = await http(context)
+        .post('/v1/auth/login')
+        .send({ email, password: TEST_PASSWORD, organizationSlug: slug })
+        .expect(200);
+      return response.body as { accessToken: string; refreshToken: string };
+    };
+
+    const liveSessions = (userId: string) =>
+      context.prisma.session.count({ where: { userId, revokedAt: null } });
+
+    const logoutAudits = () => context.prisma.auditLog.count({ where: { action: 'user.logout' } });
+
+    it('revokes the chain the refresh token belongs to', async () => {
+      await logout(tenant.owner.accessToken, tenant.ownerRefreshToken).expect(204);
 
       const response = await refresh(tenant.ownerRefreshToken).expect(401);
       expect(response.body.code).toBe('SESSION_REVOKED');
+
+      const rows = await context.prisma.session.findMany({
+        where: { userId: tenant.owner.userId },
+      });
+      expect(rows.every((row) => row.revokedReason === 'user_logout')).toBe(true);
+      expect(await logoutAudits()).toBe(1);
     });
 
-    it('is idempotent and tolerates a malformed token', async () => {
-      const logout = () =>
-        http(context)
-          .post('/v1/auth/logout')
-          .set('authorization', `Bearer ${tenant.owner.accessToken}`)
-          .send({ refreshToken: tenant.ownerRefreshToken });
+    it("refuses to revoke another user's session, even across organizations", async () => {
+      // F8. The attacker is fully authenticated as themselves and has obtained the
+      // victim's refresh token. Before the fix, logout revoked whatever family the token
+      // named, so this ended the victim's session.
+      const attackerTenant = await createTenant(context, 'attacker');
 
-      await logout().expect(204);
-      await logout().expect(204);
+      await logout(attackerTenant.owner.accessToken, tenant.ownerRefreshToken).expect(204);
 
+      // Nothing about the victim changed in the database...
+      const victimRows = await context.prisma.session.findMany({
+        where: { userId: tenant.owner.userId },
+      });
+      expect(victimRows).toHaveLength(1);
+      expect(victimRows[0]?.revokedAt).toBeNull();
+      expect(victimRows[0]?.revokedReason).toBeNull();
+      // ...the attacker's own session is untouched, and nothing was audited as a logout...
+      expect(await liveSessions(attackerTenant.owner.userId)).toBe(1);
+      expect(await logoutAudits()).toBe(0);
+
+      // ...and the victim can still rotate.
+      await refresh(tenant.ownerRefreshToken).expect(200);
+    });
+
+    it("refuses to revoke another member's session inside the same organization", async () => {
+      const member = await addMember(context, tenant, 'RESPONDER');
+
+      await logout(member.accessToken, tenant.ownerRefreshToken).expect(204);
+
+      expect(await liveSessions(tenant.owner.userId)).toBe(1);
+      await refresh(tenant.ownerRefreshToken).expect(200);
+    });
+
+    it('refuses a foreign token that has already been rotated', async () => {
+      // An old token from earlier in the victim's chain still names the live family.
+      const rotated = await refresh(tenant.ownerRefreshToken).expect(200);
+      const attackerTenant = await createTenant(context, 'attacker');
+
+      await logout(attackerTenant.owner.accessToken, tenant.ownerRefreshToken).expect(204);
+
+      await refresh(rotated.body.refreshToken as string).expect(200);
+    });
+
+    it('returns 204 and changes nothing for a malformed or tampered token', async () => {
+      await logout(tenant.owner.accessToken, 'not-a-real-token').expect(204);
+      await logout(tenant.owner.accessToken, `${tenant.ownerRefreshToken.slice(0, -4)}AAAA`).expect(
+        204,
+      );
+
+      expect(await liveSessions(tenant.owner.userId)).toBe(1);
+      expect(await logoutAudits()).toBe(0);
+    });
+
+    it('rejects logout without an authenticated caller', async () => {
       await http(context)
         .post('/v1/auth/logout')
-        .set('authorization', `Bearer ${tenant.owner.accessToken}`)
-        .send({ refreshToken: 'not-a-real-token' })
+        .send({ refreshToken: tenant.ownerRefreshToken })
+        .expect(401);
+      expect(await liveSessions(tenant.owner.userId)).toBe(1);
+    });
+
+    it('treats an expired refresh token as a no-op', async () => {
+      // Same claims, same key, but an exp in the past, so verification itself rejects it.
+      const jwt = new JwtService();
+      const claims = jwt.decode<Record<string, unknown>>(tenant.ownerRefreshToken);
+      const expired = jwt.sign(
+        {
+          ...claims,
+          iat: Math.floor(Date.now() / 1000) - 120,
+          exp: Math.floor(Date.now() / 1000) - 60,
+        },
+        { secret: context.app.get(AppConfigService).jwtRefreshSecret, algorithm: 'HS256' },
+      );
+      expect(() => context.app.get(TokenService).verifyRefreshToken(expired)).toThrow(/expired/);
+
+      await logout(tenant.owner.accessToken, expired).expect(204);
+      expect(await liveSessions(tenant.owner.userId)).toBe(1);
+      expect(await logoutAudits()).toBe(0);
+    });
+
+    it('invalidates the access token of the session that logged out, immediately', async () => {
+      await callMe(tenant.owner.accessToken).expect(200);
+      await logout(tenant.owner.accessToken, tenant.ownerRefreshToken).expect(204);
+
+      const response = await callMe(tenant.owner.accessToken).expect(401);
+      expect(response.body.code).toBe('SESSION_REVOKED');
+    });
+
+    it('is idempotent: logging out a revoked chain again is 204 and audits once', async () => {
+      // The second call comes from another device of the same user, because the first
+      // device's access token died with its session.
+      const other = await login(tenant.owner.email, tenant.slug);
+
+      await logout(tenant.owner.accessToken, tenant.ownerRefreshToken).expect(204);
+      await logout(other.accessToken, tenant.ownerRefreshToken).expect(204);
+
+      expect(
+        await context.prisma.session.count({
+          where: { userId: tenant.owner.userId, revokedAt: null },
+        }),
+      ).toBe(1); // only the other device
+      expect(await logoutAudits()).toBe(1);
+    });
+
+    it('handles concurrent logouts of the same chain', async () => {
+      const devices = await Promise.all(
+        Array.from({ length: 5 }, () => login(tenant.owner.email, tenant.slug)),
+      );
+
+      const results = await Promise.all(
+        devices.map((device) => logout(device.accessToken, tenant.ownerRefreshToken)),
+      );
+
+      expect(results.map((r) => r.status)).toEqual([204, 204, 204, 204, 204]);
+      const target = await context.prisma.session.findFirstOrThrow({
+        where: {
+          tokenHash: context.app.get(TokenService).hashRefreshToken(tenant.ownerRefreshToken),
+        },
+      });
+      expect(target.revokedAt).not.toBeNull();
+      // The five devices doing the logging out are unaffected.
+      expect(await liveSessions(tenant.owner.userId)).toBe(5);
+      // Only the request whose UPDATE actually changed rows records the event.
+      expect(await logoutAudits()).toBe(1);
+    });
+
+    it('cannot be undone by refreshing afterwards', async () => {
+      await logout(tenant.owner.accessToken, tenant.ownerRefreshToken).expect(204);
+
+      const response = await refresh(tenant.ownerRefreshToken).expect(401);
+      expect(response.body.code).toBe('SESSION_REVOKED');
+      // No new session row was issued to whoever presented it.
+      expect(await context.prisma.session.count({ where: { userId: tenant.owner.userId } })).toBe(
+        1,
+      );
+    });
+
+    it('never leaves a live chain when logout races refresh', async () => {
+      // Whichever wins, the user logged out, so nothing in the family may remain usable.
+      // Without the user-row lock, a child appended by the refresh after logout's UPDATE
+      // took its snapshot survived the logout. Repeated to give the interleaving a chance.
+      for (let round = 0; round < 10; round += 1) {
+        const device = await login(tenant.owner.email, tenant.slug);
+
+        const [out, rotated] = await Promise.all([
+          logout(device.accessToken, device.refreshToken),
+          refresh(device.refreshToken),
+        ]);
+        expect(out.status).toBe(204);
+
+        if (rotated.status === 200) {
+          const child = rotated.body.refreshToken as string;
+          const again = await refresh(child).expect(401);
+          expect(again.body.code).toBe('SESSION_REVOKED');
+        } else {
+          expect(rotated.status).toBe(401);
+        }
+      }
+
+      // Only the registration session, which never logged out, is still live.
+      expect(await liveSessions(tenant.owner.userId)).toBe(1);
+    });
+
+    it('never leaves a live session when a password reset races refresh', async () => {
+      const sessions = context.app.get(SessionService);
+      for (let round = 0; round < 10; round += 1) {
+        const device = await login(tenant.owner.email, tenant.slug);
+
+        const [, rotated] = await Promise.all([
+          sessions.revokeAllForUser(tenant.owner.userId, 'password_reset'),
+          refresh(device.refreshToken),
+        ]);
+
+        if (rotated.status === 200) {
+          await refresh(rotated.body.refreshToken as string).expect(401);
+        }
+        expect(await liveSessions(tenant.owner.userId)).toBe(0);
+      }
+    });
+
+    it('ends only the device that logged out, leaving other sessions alive', async () => {
+      const laptop = await login(tenant.owner.email, tenant.slug);
+      const phone = await login(tenant.owner.email, tenant.slug);
+
+      await logout(laptop.accessToken, laptop.refreshToken).expect(204);
+
+      await refresh(laptop.refreshToken).expect(401);
+      await refresh(phone.refreshToken).expect(200);
+      // The registration session is a third device and is also still alive.
+      await refresh(tenant.ownerRefreshToken).expect(200);
+    });
+
+    it('preserves global revocation through logout-all', async () => {
+      const second = await login(tenant.owner.email, tenant.slug);
+      await http(context)
+        .post('/v1/auth/logout-all')
+        .set('authorization', `Bearer ${second.accessToken}`)
         .expect(204);
+
+      expect(await liveSessions(tenant.owner.userId)).toBe(0);
+      await refresh(second.refreshToken).expect(401);
+      await refresh(tenant.ownerRefreshToken).expect(401);
     });
 
     it('logout-all invalidates access tokens already in circulation', async () => {
