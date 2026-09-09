@@ -100,7 +100,8 @@ describe('Tenant isolation (e2e)', () => {
     const webhook = await http(context)
       .post('/v1/webhooks')
       .set(asAlpha)
-      .send({ url: 'https://hooks.alpha.example.com/in', events: ['incident.created'] })
+      // Loopback: allowed in test mode and needs no DNS. Registration resolves the host.
+      .send({ url: 'http://127.0.0.1:9/alpha-in', events: ['incident.created'] })
       .expect(201);
 
     const apiKey = await http(context)
