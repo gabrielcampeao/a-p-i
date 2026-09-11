@@ -180,20 +180,27 @@ export class AuthService {
   async refresh(refreshToken: string, context: SessionContext): Promise<AuthTokens> {
     const rotated = await this.sessions.rotate(refreshToken, context);
 
-    // The refresh token deliberately does not carry the organization or role: both are
-    // re-read here so a demotion between refreshes takes effect on the next token.
-    const membership = await this.prisma.membership.findFirst({
-      where: { userId: rotated.userId },
-      orderBy: { createdAt: 'asc' },
-      select: { organizationId: true, role: true },
-    });
+    // The refresh token deliberately does not carry the role: it is re-read here so a
+    // demotion between refreshes takes effect on the next token. The organization comes
+    // from the session - refresh used to pick the user's oldest membership, which moved
+    // anyone signed into a second organization back into their first one.
+    const membership = await this.membershipForRefresh(rotated.userId, rotated.organizationId);
 
     if (!membership) {
       await this.sessions.revokeFamily(rotated.userId, rotated.family, 'no_membership');
       throw new UnauthorizedError(
         ErrorCode.NOT_A_MEMBER,
-        'Account is no longer in any organization',
+        'You are no longer a member of the organization this session was signed into',
       );
+    }
+
+    if (!rotated.organizationId) {
+      // A chain from before sessions recorded their organization: pin it now, so it can
+      // never be resolved differently on a later refresh.
+      await this.prisma.session.update({
+        where: { id: rotated.sessionId },
+        data: { organizationId: membership.organizationId },
+      });
     }
 
     return {
@@ -394,13 +401,33 @@ export class AuthService {
     return memberships[0] as { organizationId: string; role: Role };
   }
 
+  /**
+   * The membership a refresh should issue tokens for. A session that predates the
+   * organization column is only resolved when the answer is unambiguous; a user with
+   * several memberships has to sign in again and choose.
+   */
+  private async membershipForRefresh(userId: string, organizationId: string | null) {
+    if (organizationId) {
+      return this.prisma.membership.findUnique({
+        where: { organizationId_userId: { organizationId, userId } },
+        select: { organizationId: true, role: true },
+      });
+    }
+    const memberships = await this.prisma.membership.findMany({
+      where: { userId },
+      select: { organizationId: true, role: true },
+      take: 2,
+    });
+    return memberships.length === 1 ? memberships[0] : null;
+  }
+
   private async mintTokens(
     userId: string,
     organizationId: string,
     role: Role,
     context: SessionContext,
   ): Promise<AuthTokens> {
-    const session = await this.sessions.issue(userId, context);
+    const session = await this.sessions.issue(userId, organizationId, context);
 
     return {
       accessToken: this.tokens.signAccessToken({

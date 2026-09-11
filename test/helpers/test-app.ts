@@ -85,7 +85,8 @@ export async function resetDatabase(prisma: PrismaService): Promise<void> {
   // trigger is not a substitute for restricting who can reach the database.
   await prisma.$executeRawUnsafe(`
     TRUNCATE TABLE
-      organizations, users, sessions, password_reset_tokens, email_verification_tokens
+      organizations, users, sessions, password_reset_tokens, email_verification_tokens,
+      invitations
     RESTART IDENTITY CASCADE
   `);
 }

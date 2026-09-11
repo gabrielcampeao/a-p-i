@@ -94,7 +94,7 @@ export class AuthenticationGuard implements CanActivate {
       }),
       this.prisma.session.findUnique({
         where: { id: claims.sid },
-        select: { userId: true, revokedAt: true },
+        select: { userId: true, organizationId: true, revokedAt: true },
       }),
     ]);
 
@@ -113,7 +113,12 @@ export class AuthenticationGuard implements CanActivate {
     // The tokensValidFrom comparison below cannot do that on its own: iat has whole-second
     // resolution, and the slack it needs let a token issued in the ~2 seconds before a
     // revocation outlive it for its full lifetime. Real-database tests caught that.
-    if (!session || session.userId !== claims.sub || session.revokedAt) {
+    if (
+      !session ||
+      session.userId !== claims.sub ||
+      session.revokedAt ||
+      (session.organizationId !== null && session.organizationId !== claims.org)
+    ) {
       this.metrics.authFailures.inc({ reason: 'session_revoked' });
       throw new UnauthorizedError(ErrorCode.SESSION_REVOKED, 'Session has been revoked');
     }

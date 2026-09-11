@@ -177,6 +177,10 @@ export class MaintenanceWorker extends BaseWorker {
       where: { expiresAt: { lt: new Date(now.getTime() - 24 * 3_600_000) } },
     });
 
+    const invitations = await this.prisma.invitation.deleteMany({
+      where: { expiresAt: { lt: now } },
+    });
+
     const alerts = await this.alerts.markResolvedForClosedIncidents(
       new Date(now.getTime() - 7 * 24 * 3_600_000),
     );
@@ -203,7 +207,8 @@ export class MaintenanceWorker extends BaseWorker {
 
     this.logger.log(
       `Purge complete: ${idempotency.count} idempotency keys, ${sessions} sessions, ` +
-        `${resets.count} reset tokens, ${alerts} alerts closed, ${orphaned.length} deliveries requeued`,
+        `${resets.count} reset tokens, ${invitations.count} invitations, ${alerts} alerts closed, ` +
+        `${orphaned.length} deliveries requeued`,
     );
   }
 }

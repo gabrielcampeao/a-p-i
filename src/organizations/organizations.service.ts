@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { type Organization, Role } from '@prisma/client';
+import { ActorType, type Organization, Role } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { PasswordService } from '../common/crypto/password.service';
 import { generateToken } from '../common/crypto/crypto.util';
@@ -15,6 +15,9 @@ import {
 } from '../common/errors/app-error';
 import { ROLE_RANK } from '../auth/rbac/permissions';
 import type { UserPrincipal } from '../auth/principal';
+
+/** An invitation stays open for a week, after which the inviter has to ask again. */
+const INVITATION_TTL_MS = 7 * 24 * 3_600_000;
 
 export interface MemberView {
   userId: string;
@@ -97,15 +100,23 @@ export class OrganizationsService {
   /**
    * Adds a member.
    *
-   * There is no email transport in this project, so an invitation is modelled as a direct
-   * add with a generated one-time password that the inviter passes on out of band. The
-   * authorization rules - which are the interesting part - are identical either way.
+   * There is no email transport in this project. An address with no account gets one,
+   * with a generated one-time password the inviter passes on out of band.
+   *
+   * An address that already has an account gets a pending invitation instead, which the
+   * account holder accepts while signed in as themselves. Adding them directly - what
+   * this used to do - let any admin attach any account they could name by email to their
+   * organization, then page that person through an escalation policy and learn their
+   * user id, all without the person agreeing to anything.
    */
   async inviteMember(
     organizationId: string,
     actor: UserPrincipal,
     input: { email: string; name: string; role: Role },
-  ): Promise<{ userId: string; temporaryPassword?: string }> {
+  ): Promise<
+    | { status: 'created'; userId: string; temporaryPassword: string }
+    | { status: 'invited'; invitationId: string; expiresAt: Date }
+  > {
     this.assertMayGrant(actor.role, input.role);
 
     const existing = await this.prisma.user.findUnique({
@@ -114,56 +125,161 @@ export class OrganizationsService {
     });
 
     if (existing) {
-      try {
-        await this.prisma.membership.create({
-          data: { organizationId, userId: existing.id, role: input.role },
-        });
-      } catch (error) {
-        if (isUniqueViolation(error)) {
-          throw new ConflictError(
-            ErrorCode.RESOURCE_CONFLICT,
-            'This user is already a member of the organization',
-          );
-        }
-        throw error;
+      const alreadyMember = await this.prisma.membership.findUnique({
+        where: { organizationId_userId: { organizationId, userId: existing.id } },
+        select: { id: true },
+      });
+      if (alreadyMember) {
+        throw new ConflictError(
+          ErrorCode.RESOURCE_CONFLICT,
+          'This user is already a member of the organization',
+        );
       }
 
-      await this.audit.record({
-        organizationId,
-        action: AuditAction.MemberInvited,
-        resourceType: 'membership',
-        resourceId: existing.id,
-        metadata: { role: input.role, existingAccount: true },
-        actor,
+      const expiresAt = new Date(Date.now() + INVITATION_TTL_MS);
+      // Re-inviting refreshes the offer rather than failing: the inviter's intent is
+      // unchanged, and the role may have been corrected.
+      const invitation = await this.prisma.$transaction(async (tx) => {
+        const row = await tx.invitation.upsert({
+          where: { organizationId_userId: { organizationId, userId: existing.id } },
+          create: {
+            organizationId,
+            userId: existing.id,
+            role: input.role,
+            invitedById: actor.userId,
+            expiresAt,
+          },
+          update: {
+            role: input.role,
+            invitedById: actor.userId,
+            expiresAt,
+            createdAt: new Date(),
+          },
+          select: { id: true, expiresAt: true },
+        });
+        await this.audit.recordInTransaction(tx, {
+          organizationId,
+          action: AuditAction.MemberInvited,
+          resourceType: 'invitation',
+          resourceId: row.id,
+          metadata: { role: input.role, existingAccount: true },
+          actor,
+        });
+        return row;
       });
 
-      return { userId: existing.id };
+      return { status: 'invited', invitationId: invitation.id, expiresAt: invitation.expiresAt };
     }
 
     const temporaryPassword = generateToken(18);
     const passwordHash = await this.passwords.hash(temporaryPassword);
 
-    const user = await this.prisma.$transaction(async (tx) => {
-      const created = await tx.user.create({
-        data: { email: input.email, name: input.name, passwordHash },
+    const user = await this.prisma
+      .$transaction(async (tx) => {
+        const created = await tx.user.create({
+          data: { email: input.email, name: input.name, passwordHash },
+        });
+        await tx.membership.create({
+          data: { organizationId, userId: created.id, role: input.role },
+        });
+        // Written in the same transaction: a membership that commits without its audit row
+        // is precisely the gap an attacker would want.
+        await this.audit.recordInTransaction(tx, {
+          organizationId,
+          action: AuditAction.MemberInvited,
+          resourceType: 'membership',
+          resourceId: created.id,
+          metadata: { role: input.role, existingAccount: false },
+          actor,
+        });
+        return created;
+      })
+      .catch((error: unknown) => {
+        // Two admins inviting the same new address at once: one creates the account, the
+        // other lands here. Retrying would take the existing-account path.
+        if (isUniqueViolation(error)) {
+          throw new ConflictError(
+            ErrorCode.RESOURCE_CONFLICT,
+            'An account for this address was created concurrently; retry the invitation',
+          );
+        }
+        throw error;
       });
-      await tx.membership.create({
-        data: { organizationId, userId: created.id, role: input.role },
-      });
-      // Written in the same transaction: a membership that commits without its audit row
-      // is precisely the gap an attacker would want.
-      await this.audit.recordInTransaction(tx, {
-        organizationId,
-        action: AuditAction.MemberInvited,
-        resourceType: 'membership',
-        resourceId: created.id,
-        metadata: { role: input.role, existingAccount: false },
-        actor,
-      });
-      return created;
-    });
 
-    return { userId: user.id, temporaryPassword };
+    return { status: 'created', userId: user.id, temporaryPassword };
+  }
+
+  /** Pending, unexpired invitations addressed to the signed-in account. */
+  async listInvitationsFor(userId: string) {
+    const rows = await this.prisma.invitation.findMany({
+      where: { userId, expiresAt: { gt: new Date() } },
+      select: {
+        id: true,
+        role: true,
+        expiresAt: true,
+        createdAt: true,
+        organization: { select: { id: true, name: true, slug: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+    return rows;
+  }
+
+  /**
+   * Turns an invitation into a membership. Only the invitee can do this: the lookup is
+   * keyed on the authenticated user as well as the id, so someone else's invitation id
+   * is indistinguishable from one that does not exist.
+   */
+  async acceptInvitation(
+    userId: string,
+    invitationId: string,
+  ): Promise<{ organizationId: string }> {
+    return this.prisma.$transaction(async (tx) => {
+      const invitation = await tx.invitation.findFirst({
+        where: { id: invitationId, userId, expiresAt: { gt: new Date() } },
+      });
+      if (!invitation) throw new NotFoundError('Invitation');
+
+      // The delete is the claim. Two concurrent accepts both read the row; only one
+      // deletes it, and the other sees a count of zero once the first commits.
+      const claimed = await tx.invitation.deleteMany({ where: { id: invitation.id } });
+      if (claimed.count === 0) throw new NotFoundError('Invitation');
+
+      await tx.membership.create({
+        data: { organizationId: invitation.organizationId, userId, role: invitation.role },
+      });
+
+      await this.audit.recordInTransaction(tx, {
+        organizationId: invitation.organizationId,
+        action: AuditAction.MemberInvitationAccepted,
+        resourceType: 'membership',
+        resourceId: userId,
+        metadata: { role: invitation.role, invitationId: invitation.id },
+        actor: { type: ActorType.USER, id: userId },
+      });
+
+      return { organizationId: invitation.organizationId };
+    });
+  }
+
+  async declineInvitation(userId: string, invitationId: string): Promise<void> {
+    const invitation = await this.prisma.invitation.findFirst({
+      where: { id: invitationId, userId },
+      select: { id: true, organizationId: true },
+    });
+    if (!invitation) throw new NotFoundError('Invitation');
+
+    const deleted = await this.prisma.invitation.deleteMany({ where: { id: invitation.id } });
+    if (deleted.count === 0) throw new NotFoundError('Invitation');
+
+    await this.audit.record({
+      organizationId: invitation.organizationId,
+      action: AuditAction.MemberInvitationDeclined,
+      resourceType: 'invitation',
+      resourceId: invitation.id,
+      actor: { type: ActorType.USER, id: userId },
+    });
   }
 
   async changeRole(

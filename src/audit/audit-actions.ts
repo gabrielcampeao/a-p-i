@@ -19,6 +19,8 @@ export const AuditAction = {
   OrganizationCreated: 'organization.created',
   OrganizationUpdated: 'organization.updated',
   MemberInvited: 'member.invited',
+  MemberInvitationAccepted: 'member.invitation_accepted',
+  MemberInvitationDeclined: 'member.invitation_declined',
   MemberRoleChanged: 'member.role_changed',
   MemberRemoved: 'member.removed',
 

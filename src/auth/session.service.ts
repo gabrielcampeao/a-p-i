@@ -26,7 +26,7 @@ export interface IssuedSession {
 export type OwnedRevocationOutcome = 'revoked' | 'already_revoked' | 'invalid' | 'not_owner';
 
 type RotationOutcome =
-  | { kind: 'rotated'; issued: IssuedSession; userId: string }
+  | { kind: 'rotated'; issued: IssuedSession; userId: string; organizationId: string | null }
   | { kind: 'unknown' }
   | { kind: 'revoked' }
   | { kind: 'expired' }
@@ -62,9 +62,13 @@ export class SessionService {
     private readonly metrics: MetricsService,
   ) {}
 
-  /** Starts a new chain. Called on login only. */
-  async issue(userId: string, context: SessionContext = {}): Promise<IssuedSession> {
-    return this.append(this.prisma, { userId, family: randomUUID(), context });
+  /** Starts a new chain, signed into one organization. Called on login and registration. */
+  async issue(
+    userId: string,
+    organizationId: string,
+    context: SessionContext = {},
+  ): Promise<IssuedSession> {
+    return this.append(this.prisma, { userId, organizationId, family: randomUUID(), context });
   }
 
   /**
@@ -76,7 +80,7 @@ export class SessionService {
   async rotate(
     refreshToken: string,
     context: SessionContext = {},
-  ): Promise<IssuedSession & { userId: string }> {
+  ): Promise<IssuedSession & { userId: string; organizationId: string | null }> {
     const claims = this.tokens.verifyRefreshToken(refreshToken);
     const tokenHash = this.tokens.hashRefreshToken(refreshToken);
 
@@ -103,16 +107,26 @@ export class SessionService {
 
       const issued = await this.append(tx, {
         userId: session.userId,
+        organizationId: session.organizationId,
         family: session.family,
         parentSessionId: session.id,
         context,
       });
-      return { kind: 'rotated', issued, userId: session.userId };
+      return {
+        kind: 'rotated',
+        issued,
+        userId: session.userId,
+        organizationId: session.organizationId,
+      };
     });
 
     switch (outcome.kind) {
       case 'rotated':
-        return { ...outcome.issued, userId: outcome.userId };
+        return {
+          ...outcome.issued,
+          userId: outcome.userId,
+          organizationId: outcome.organizationId,
+        };
 
       case 'unknown':
         // Signature checks out but the row is gone. The only way to hold a validly signed
@@ -150,6 +164,7 @@ export class SessionService {
     db: Db,
     input: {
       userId: string;
+      organizationId: string | null;
       family: string;
       parentSessionId?: string;
       context: SessionContext;
@@ -168,6 +183,7 @@ export class SessionService {
       data: {
         id: sessionId,
         userId: input.userId,
+        organizationId: input.organizationId,
         family: input.family,
         tokenHash: this.tokens.hashRefreshToken(refreshToken),
         parentSessionId: input.parentSessionId ?? null,

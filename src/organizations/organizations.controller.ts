@@ -111,9 +111,9 @@ export class OrganizationsController {
   @ApiOperation({
     summary: 'Add a member',
     description:
-      'For an address with no existing account, the response includes a one-time password ' +
-      'to hand over out of band - this project has no mail transport. The new member ' +
-      'should change it immediately.',
+      'For an address with no account, creates one and returns a one-time password to hand ' +
+      'over out of band (there is no mail transport). For an existing account, creates a ' +
+      'pending invitation the account holder must accept via /v1/invitations.',
   })
   invite(
     @CurrentOrg() organizationId: string,
