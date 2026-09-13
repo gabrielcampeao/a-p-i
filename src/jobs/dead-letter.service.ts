@@ -3,7 +3,7 @@ import { FailedJobStatus, type Prisma } from '@prisma/client';
 import type { Job } from 'bullmq';
 import { PrismaService } from '../database/prisma.service';
 import { MetricsService } from '../metrics/metrics.service';
-import { NotFoundError } from '../common/errors/app-error';
+import { ConflictError, ErrorCode, NotFoundError } from '../common/errors/app-error';
 import { cursorFilter, decodeCursor, toPage, type Page } from '../common/pagination/cursor';
 import { QueueService } from './queue.service';
 import type { JobNameValue, QueueNameValue } from './queue-names';
@@ -149,25 +149,51 @@ export class DeadLetterService {
   async retry(organizationId: string, id: string, retriedById: string): Promise<void> {
     const record = await this.findById(organizationId, id);
 
-    await this.queues.enqueue(
-      record.queue as QueueNameValue,
-      record.jobName as JobNameValue,
-      record.payload as object,
-      // A fresh id: reusing the original would be rejected as a duplicate by BullMQ.
-      { jobId: `retry:${record.id}:${Date.now()}` },
-    );
-
-    await this.prisma.failedJob.update({
-      where: { id: record.id },
+    // Claim first, enqueue second. Checking the status and then updating it let two
+    // concurrent retries - or a retry of a job already retried or discarded - each put
+    // another copy of the job on the queue.
+    const claimed = await this.prisma.failedJob.updateMany({
+      where: { id: record.id, organizationId, status: FailedJobStatus.FAILED },
       data: { status: FailedJobStatus.RETRIED, retriedAt: new Date(), retriedById },
     });
+    if (claimed.count === 0) {
+      throw new ConflictError(
+        ErrorCode.RESOURCE_CONFLICT,
+        'This failed job has already been retried or discarded',
+      );
+    }
+
+    try {
+      await this.queues.enqueue(
+        record.queue as QueueNameValue,
+        record.jobName as JobNameValue,
+        record.payload as object,
+        // A fresh id: reusing the original would be rejected as a duplicate by BullMQ.
+        { jobId: `retry:${record.id}:${Date.now()}` },
+      );
+    } catch (error) {
+      // Nothing was queued, so the record must go back to being retryable.
+      await this.prisma.failedJob.updateMany({
+        where: { id: record.id, status: FailedJobStatus.RETRIED },
+        data: { status: FailedJobStatus.FAILED, retriedAt: null, retriedById: null },
+      });
+      throw error;
+    }
   }
 
   async discard(organizationId: string, id: string): Promise<void> {
-    await this.findById(organizationId, id);
-    await this.prisma.failedJob.updateMany({
-      where: { id, organizationId },
+    const record = await this.findById(organizationId, id);
+    if (record.status === FailedJobStatus.DISCARDED) return;
+
+    const claimed = await this.prisma.failedJob.updateMany({
+      where: { id, organizationId, status: FailedJobStatus.FAILED },
       data: { status: FailedJobStatus.DISCARDED },
     });
+    if (claimed.count === 0) {
+      throw new ConflictError(
+        ErrorCode.RESOURCE_CONFLICT,
+        'This failed job has already been retried',
+      );
+    }
   }
 }
