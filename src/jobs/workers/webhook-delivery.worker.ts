@@ -34,6 +34,7 @@ export class WebhookDeliveryWorker extends BaseWorker {
 
   protected async process(job: Job): Promise<void> {
     const { deliveryId } = job.data as DeliverWebhookJobData;
-    await this.dispatcher.deliver(deliveryId);
+    const finalAttempt = job.attemptsMade + 1 >= (job.opts.attempts ?? 1);
+    await this.dispatcher.deliver(deliveryId, { finalAttempt });
   }
 }

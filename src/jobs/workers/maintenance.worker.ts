@@ -9,10 +9,13 @@ import { AlertsService } from '../../alerts/alerts.service';
 import { IncidentsService } from '../../incidents/incidents.service';
 import { PostmortemsService } from '../../postmortems/postmortems.service';
 import { SessionService } from '../../auth/session.service';
+import { EscalationService } from '../../escalation/escalation.service';
 import { DeadLetterService } from '../dead-letter.service';
 import { JobName, QueueName } from '../queue-names';
 import { QueueService } from '../queue.service';
 import { BaseWorker } from './worker-host';
+import { jobId } from '../job-id';
+import { deliveryJob } from '../../webhooks/webhook-dispatcher.service';
 
 /**
  * Periodic housekeeping.
@@ -33,6 +36,7 @@ export class MaintenanceWorker extends BaseWorker {
     private readonly sessions: SessionService,
     private readonly queues: QueueService,
     private readonly config: AppConfigService,
+    private readonly escalation: EscalationService,
   ) {
     super(QueueName.Maintenance, redis, metrics, deadLetters, 2);
   }
@@ -40,6 +44,7 @@ export class MaintenanceWorker extends BaseWorker {
   protected async process(job: Job): Promise<void> {
     switch (job.name) {
       case JobName.DetectStaleIncidents:
+        await this.rearmLostEscalations();
         await this.detectStaleIncidents();
         await this.refreshGauges();
         return;
@@ -77,6 +82,41 @@ export class MaintenanceWorker extends BaseWorker {
     }
 
     await this.queues.refreshDepthMetrics();
+  }
+
+  /**
+   * Re-arms the first escalation for incidents that never got one.
+   *
+   * Scheduling happens after the incident commits, so a Redis outage at that moment
+   * leaves an incident with a policy but no job. Harmless to repeat: the job id is
+   * derived from (incident, round, level), so an incident whose job is still waiting in
+   * Redis is not scheduled twice, and one that has started escalating is not selected.
+   */
+  private async rearmLostEscalations(): Promise<void> {
+    const candidates = await this.prisma.incident.findMany({
+      where: {
+        acknowledgedAt: null,
+        status: { notIn: [IncidentStatus.RESOLVED, IncidentStatus.CLOSED] },
+        escalationPolicyId: { not: null },
+        escalationLevel: 0,
+        escalationRound: 0,
+        // Give the normal path a moment before assuming it failed.
+        triggeredAt: { lt: new Date(Date.now() - 60_000) },
+      },
+      select: {
+        id: true,
+        organizationId: true,
+        severity: true,
+        escalationPolicyId: true,
+        triggeredAt: true,
+      },
+      orderBy: { triggeredAt: 'asc' },
+      take: 200,
+    });
+
+    for (const incident of candidates) {
+      await this.escalation.scheduleFirstEscalation(incident);
+    }
   }
 
   /**
@@ -126,7 +166,7 @@ export class MaintenanceWorker extends BaseWorker {
             incidentId: incident.id,
             reason: 'stale_incident',
           },
-          { jobId: `stale:${incident.id}` },
+          { jobId: jobId('stale', incident.id) },
         );
       }
     }
@@ -152,7 +192,7 @@ export class MaintenanceWorker extends BaseWorker {
         },
         {
           // One reminder per incident per day, rather than one every fifteen minutes.
-          jobId: `postmortem:${incident.id}:${new Date().toISOString().slice(0, 10)}`,
+          jobId: jobId('postmortem', incident.id, new Date().toISOString().slice(0, 10)),
         },
       );
     }
@@ -192,17 +232,14 @@ export class MaintenanceWorker extends BaseWorker {
         status: { in: [DeliveryStatus.PENDING, DeliveryStatus.DELIVERING] },
         updatedAt: { lt: new Date(now.getTime() - 5 * 60_000) },
       },
-      select: { id: true },
+      select: { id: true, organizationId: true },
       take: 200,
     });
 
     for (const delivery of orphaned) {
-      await this.queues.enqueue(
-        QueueName.WebhookDelivery,
-        JobName.DeliverWebhook,
-        { deliveryId: delivery.id },
-        { jobId: `requeue:${delivery.id}:${Date.now()}` },
-      );
+      // The same deterministic id the relay uses: if the original job is still waiting in
+      // Redis this is a no-op, so a slow retry is not doubled up by the sweep.
+      await this.queues.enqueue(...deliveryJob(delivery, this.config.webhookMaxAttempts));
     }
 
     this.logger.log(

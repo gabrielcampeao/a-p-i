@@ -141,6 +141,12 @@ export class MetricsService {
     registers: [this.registry],
   });
 
+  readonly escalationScheduleFailures = new Counter({
+    name: 'sentinelops_escalation_schedule_failures_total',
+    help: 'Incidents committed without an escalation job; the maintenance sweep re-arms them.',
+    registers: [this.registry],
+  });
+
   readonly authFailures = new Counter({
     name: 'sentinelops_auth_failures_total',
     help: 'Authentication failures, by reason. A spike in refresh_reuse is a live incident.',

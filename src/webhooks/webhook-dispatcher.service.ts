@@ -15,9 +15,36 @@ import {
   TIMESTAMP_HEADER,
   signPayload,
 } from './webhook-signature';
+import type { JobsOptions } from 'bullmq';
+import { jobId } from '../jobs/job-id';
+import { JobName, QueueName, type JobNameValue, type QueueNameValue } from '../jobs/queue-names';
 
 export interface DeliverWebhookJobData {
   deliveryId: string;
+  /**
+   * Carried so a dead-lettered delivery is attributed to its tenant. Without it the DLQ
+   * record had no organization, and /v1/jobs/failed - the replay path the docs point
+   * operators to - could never show it.
+   */
+  organizationId: string;
+}
+
+/**
+ * The one way a delivery job is built, whichever code path enqueues it.
+ *
+ * The id is deterministic per delivery, so the relay, the "send test" endpoint and the
+ * maintenance re-queue cannot put two live jobs on the queue for the same delivery.
+ */
+export function deliveryJob(
+  delivery: { id: string; organizationId: string },
+  maxAttempts: number,
+): [QueueNameValue, JobNameValue, DeliverWebhookJobData, JobsOptions] {
+  return [
+    QueueName.WebhookDelivery,
+    JobName.DeliverWebhook,
+    { deliveryId: delivery.id, organizationId: delivery.organizationId },
+    { jobId: jobId('deliver', delivery.id), attempts: maxAttempts },
+  ];
 }
 
 /**
@@ -89,7 +116,7 @@ export class WebhookDispatcher {
    * the outcome is final, whether that is success or a 4xx the endpoint will never
    * accept.
    */
-  async deliver(deliveryId: string): Promise<void> {
+  async deliver(deliveryId: string, options: { finalAttempt?: boolean } = {}): Promise<void> {
     const delivery = await this.prisma.webhookDelivery.findUnique({
       where: { id: deliveryId },
       include: { webhook: { select: { id: true, url: true, status: true } } },
@@ -175,6 +202,7 @@ export class WebhookDispatcher {
       await this.recordAttemptError(
         deliveryId,
         `Endpoint returned ${response.status}`,
+        options.finalAttempt === true,
         response.status,
       );
       throw new Error(`Webhook endpoint returned ${response.status}`);
@@ -193,7 +221,7 @@ export class WebhookDispatcher {
       if (!message.startsWith('Webhook endpoint returned')) {
         // Transport failure - timeout, connection refused, TLS error.
         await this.webhooks.recordFailure(delivery.webhook.id);
-        await this.recordAttemptError(deliveryId, message);
+        await this.recordAttemptError(deliveryId, message, options.finalAttempt === true);
         this.metrics.webhookDeliveries.inc({ outcome: 'error' });
       }
       throw error;
@@ -217,23 +245,33 @@ export class WebhookDispatcher {
     });
   }
 
+  /**
+   * Records a retryable failure. On the last attempt the delivery is final: it used to be
+   * left PENDING, which the maintenance sweep reads as "lost between commit and enqueue"
+   * and re-queued with a fresh attempt budget - so an exhausted delivery was retried
+   * forever.
+   */
   private async recordAttemptError(
     deliveryId: string,
     error: string,
+    finalAttempt: boolean,
     responseStatus?: number,
   ): Promise<void> {
     await this.prisma.webhookDelivery.update({
       where: { id: deliveryId },
       data: {
-        status: DeliveryStatus.PENDING,
-        error: error.slice(0, 1000),
+        status: finalAttempt ? DeliveryStatus.FAILED : DeliveryStatus.PENDING,
+        error: (finalAttempt ? `Retries exhausted: ${error}` : error).slice(0, 1000),
         responseStatus: responseStatus ?? null,
       },
     });
   }
 
   /** Lets an operator confirm an endpoint works before an incident depends on it. */
-  async sendTestEvent(organizationId: string, webhookId: string): Promise<{ deliveryId: string }> {
+  async sendTestEvent(
+    organizationId: string,
+    webhookId: string,
+  ): Promise<{ deliveryId: string; organizationId: string }> {
     const webhook = await this.webhooks.findById(organizationId, webhookId);
     const eventId = randomUUID();
 
@@ -256,6 +294,6 @@ export class WebhookDispatcher {
       select: { id: true },
     });
 
-    return { deliveryId: delivery.id };
+    return { deliveryId: delivery.id, organizationId };
   }
 }

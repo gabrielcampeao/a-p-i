@@ -11,6 +11,7 @@ import { DeadLetterService } from '../dead-letter.service';
 import { JobName, QueueName } from '../queue-names';
 import { QueueService } from '../queue.service';
 import { BaseWorker } from './worker-host';
+import { jobId } from '../job-id';
 
 /**
  * Walks the escalation ladder for unacknowledged incidents.
@@ -51,6 +52,7 @@ export class EscalationWorker extends BaseWorker {
         status: true,
         acknowledgedAt: true,
         escalationLevel: true,
+        escalationRound: true,
         escalationPolicyId: true,
         organizationId: true,
       },
@@ -76,29 +78,25 @@ export class EscalationWorker extends BaseWorker {
     // ever moves forward, so a replayed job matches nothing and exits without paging.
     // Comparing on level alone would break policies that repeat, because round 2 starts
     // again at level 1.
-    const advanced = await this.prisma.incident.updateMany({
-      where: {
-        id: incident.id,
-        acknowledgedAt: null,
-        status: { notIn: [IncidentStatus.RESOLVED, IncidentStatus.CLOSED] },
-        OR: [
-          { escalationRound: { lt: data.round } },
-          { escalationRound: data.round, escalationLevel: { lt: data.level } },
-        ],
-      },
-      data: { escalationLevel: data.level, escalationRound: data.round },
-    });
+    //
+    // The advance commits together with its timeline entry and outbox event. It used to
+    // commit on its own first, so if anything after it failed, BullMQ's retry found the
+    // level already raised, took itself for a duplicate, and nobody was paged.
+    const advanced = await this.prisma.$transaction(async (tx) => {
+      const result = await tx.incident.updateMany({
+        where: {
+          id: incident.id,
+          acknowledgedAt: null,
+          status: { notIn: [IncidentStatus.RESOLVED, IncidentStatus.CLOSED] },
+          OR: [
+            { escalationRound: { lt: data.round } },
+            { escalationRound: data.round, escalationLevel: { lt: data.level } },
+          ],
+        },
+        data: { escalationLevel: data.level, escalationRound: data.round },
+      });
+      if (result.count === 0) return false;
 
-    if (advanced.count === 0) {
-      this.logger.debug(
-        `Incident ${incident.number} is already past round ${data.round} level ${data.level}; skipping duplicate`,
-      );
-      return;
-    }
-
-    const targets = await this.escalation.resolveTargets(incident.escalationPolicyId, data.level);
-
-    await this.prisma.$transaction(async (tx) => {
       await tx.incidentTimelineEvent.create({
         data: {
           incidentId: incident.id,
@@ -106,7 +104,7 @@ export class EscalationWorker extends BaseWorker {
           actorType: ActorType.SYSTEM,
           actorLabel: 'escalation-policy',
           message: `Escalated to level ${data.level}`,
-          metadata: { level: data.level, round: data.round, notified: targets.length },
+          metadata: { level: data.level, round: data.round },
         },
       });
 
@@ -122,10 +120,31 @@ export class EscalationWorker extends BaseWorker {
           severity: incident.severity,
           level: data.level,
           round: data.round,
-          notifiedUserCount: targets.length,
         },
       });
+      return true;
     });
+
+    if (!advanced) {
+      // Either a genuine duplicate, or a retry of this very rung whose transaction
+      // committed before a later step failed. Only the second may continue, and only with
+      // the steps below, which are idempotent by job id.
+      const atThisRung =
+        incident.escalationRound === data.round && incident.escalationLevel === data.level;
+      if (!atThisRung || job.attemptsMade === 0) {
+        this.logger.debug(
+          `Incident ${incident.number} is already past round ${data.round} level ${data.level}; skipping duplicate`,
+        );
+        return;
+      }
+      this.logger.warn(
+        `Resuming escalation side effects for incident ${incident.number} (attempt ${job.attemptsMade + 1})`,
+      );
+    } else {
+      this.metrics.escalations.inc({ level: String(data.level) });
+    }
+
+    const targets = await this.escalation.resolveTargets(incident.escalationPolicyId, data.level);
 
     // Notifications are a separate queue so a slow delivery provider cannot delay the
     // next rung of the ladder.
@@ -140,11 +159,9 @@ export class EscalationWorker extends BaseWorker {
           reason: 'escalation',
           level: data.level,
         },
-        { jobId: `notify:${incident.id}:${data.round}:${data.level}:${userId}` },
+        { jobId: jobId('notify', incident.id, data.round, data.level, userId) },
       );
     }
-
-    this.metrics.escalations.inc({ level: String(data.level) });
 
     const next = await this.escalation.nextStep(
       incident.escalationPolicyId,

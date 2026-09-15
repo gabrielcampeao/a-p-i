@@ -39,8 +39,8 @@ import { Permission } from '../auth/rbac/permissions';
 import { AuditAction } from '../audit/audit-actions';
 import { AuditService } from '../audit/audit.service';
 import { QueueService } from '../jobs/queue.service';
-import { JobName, QueueName } from '../jobs/queue-names';
-import { WebhookDispatcher } from './webhook-dispatcher.service';
+import { AppConfigService } from '../config/app-config.service';
+import { deliveryJob, WebhookDispatcher } from './webhook-dispatcher.service';
 import { WebhooksService } from './webhooks.service';
 
 export class CreateWebhookDto {
@@ -99,6 +99,7 @@ export class WebhooksController {
     private readonly dispatcher: WebhookDispatcher,
     private readonly queues: QueueService,
     private readonly audit: AuditService,
+    private readonly config: AppConfigService,
   ) {}
 
   @Post()
@@ -220,8 +221,11 @@ export class WebhooksController {
     description: 'Sends a signed sample payload so an integration can be verified end to end.',
   })
   async test(@CurrentOrg() organizationId: string, @Param('id', ParseUUIDPipe) id: string) {
-    const { deliveryId } = await this.dispatcher.sendTestEvent(organizationId, id);
-    await this.queues.enqueue(QueueName.WebhookDelivery, JobName.DeliverWebhook, { deliveryId });
+    const delivery = await this.dispatcher.sendTestEvent(organizationId, id);
+    const deliveryId = delivery.deliveryId;
+    await this.queues.enqueue(
+      ...deliveryJob({ id: deliveryId, organizationId }, this.config.webhookMaxAttempts),
+    );
     return { deliveryId, status: 'queued' };
   }
 

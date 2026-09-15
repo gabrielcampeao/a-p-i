@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import {
   ActorType,
   type Incident,
@@ -97,6 +97,8 @@ export type IncidentDetail = Prisma.IncidentGetPayload<{ include: typeof INCIDEN
  */
 @Injectable()
 export class IncidentsService {
+  private readonly logger = new Logger(IncidentsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly outbox: OutboxService,
@@ -190,7 +192,19 @@ export class IncidentsService {
 
     // Scheduled after the transaction commits: an escalation job for an incident that
     // was rolled back would page someone about nothing.
-    await this.escalation.scheduleFirstEscalation(incident);
+    //
+    // A failure here must not fail the request. The incident is committed; answering 500
+    // told the client it was not, and a retry with the same Idempotency-Key (released on
+    // error) then opened a duplicate. The maintenance sweep re-arms escalation for any
+    // incident left without it.
+    try {
+      await this.escalation.scheduleFirstEscalation(incident);
+    } catch (error) {
+      this.metrics.escalationScheduleFailures.inc();
+      this.logger.error(
+        `Could not schedule escalation for incident ${incident.id}; the sweep will re-arm it: ${(error as Error).message}`,
+      );
+    }
 
     return incident;
   }

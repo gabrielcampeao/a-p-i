@@ -3,6 +3,7 @@ import { EscalationTargetType, type Incident, IncidentSeverity } from '@prisma/c
 import { PrismaService } from '../database/prisma.service';
 import { QueueService } from '../jobs/queue.service';
 import { ESCALATION_JOB_OPTIONS, JobName, QueueName } from '../jobs/queue-names';
+import { jobId } from '../jobs/job-id';
 
 export interface EscalateJobData {
   incidentId: string;
@@ -34,7 +35,12 @@ export class EscalationService {
    * five minutes of silence is the wrong default, so the highest severity starts the
    * ladder immediately and then follows the configured delays from level two onward.
    */
-  async scheduleFirstEscalation(incident: Incident): Promise<void> {
+  async scheduleFirstEscalation(
+    incident: Pick<
+      Incident,
+      'id' | 'organizationId' | 'severity' | 'escalationPolicyId' | 'triggeredAt'
+    >,
+  ): Promise<void> {
     if (!incident.escalationPolicyId) return;
 
     const firstLevel = await this.prisma.escalationLevel.findFirst({
@@ -43,8 +49,11 @@ export class EscalationService {
     });
     if (!firstLevel) return;
 
-    const delayMs =
+    // Measured from when the incident was triggered, not from now, so re-arming a lost
+    // job later does not push the page back by a whole extra delay.
+    const configuredMs =
       incident.severity === IncidentSeverity.SEV1 ? 0 : firstLevel.delayMinutes * 60_000;
+    const delayMs = configuredMs - (Date.now() - incident.triggeredAt.getTime());
 
     await this.schedule(
       {
@@ -160,6 +169,6 @@ export class EscalationService {
   }
 
   private jobId(data: EscalateJobData): string {
-    return `escalate:${data.incidentId}:${data.round}:${data.level}`;
+    return jobId('escalate', data.incidentId, data.round, data.level);
   }
 }

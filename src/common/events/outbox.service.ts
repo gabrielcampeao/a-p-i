@@ -89,8 +89,14 @@ export class OutboxService {
     });
   }
 
-  async markFailed(id: string, error: string): Promise<void> {
-    await this.prisma.outboxEvent.update({
+  /**
+   * Must be given the transaction that claimed the row. The claim holds a FOR UPDATE lock
+   * on it until commit, so an update through any other connection waits on that lock -
+   * inside the very transaction it is waiting for. This used to use the shared client and
+   * stalled the whole batch until the interactive-transaction timeout rolled it back.
+   */
+  async markFailed(tx: Prisma.TransactionClient, id: string, error: string): Promise<void> {
+    await tx.outboxEvent.update({
       where: { id },
       data: { attempts: { increment: 1 }, lastError: error.slice(0, 1000) },
     });

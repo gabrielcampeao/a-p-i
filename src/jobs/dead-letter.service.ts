@@ -7,6 +7,7 @@ import { ConflictError, ErrorCode, NotFoundError } from '../common/errors/app-er
 import { cursorFilter, decodeCursor, toPage, type Page } from '../common/pagination/cursor';
 import { QueueService } from './queue.service';
 import type { JobNameValue, QueueNameValue } from './queue-names';
+import { jobId } from './job-id';
 
 /**
  * Keys whose values never belong in a dead-letter record. A DLQ is read by operators
@@ -169,7 +170,7 @@ export class DeadLetterService {
         record.jobName as JobNameValue,
         record.payload as object,
         // A fresh id: reusing the original would be rejected as a duplicate by BullMQ.
-        { jobId: `retry:${record.id}:${Date.now()}` },
+        { jobId: jobId('retry', record.id, Date.now()) },
       );
     } catch (error) {
       // Nothing was queued, so the record must go back to being retryable.
