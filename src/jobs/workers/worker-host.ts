@@ -67,7 +67,7 @@ export abstract class BaseWorker implements OnModuleInit, BeforeApplicationShutd
     };
 
     this.worker = new Worker(this.queueName, processor, {
-      connection: this.redis.createQueueConnection(`worker:${this.queueName}`),
+      connection: this.redis.createWorkerConnection(`worker:${this.queueName}`),
       concurrency: this.concurrency,
     });
 

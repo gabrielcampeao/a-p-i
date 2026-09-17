@@ -1,6 +1,6 @@
 import { Injectable, Logger, type OnApplicationShutdown, type OnModuleInit } from '@nestjs/common';
 import { PrismaPg } from '@prisma/adapter-pg';
-import { PrismaClient } from '@prisma/client';
+import { type Prisma, PrismaClient } from '@prisma/client';
 import { AppConfigService } from '../config/app-config.service';
 
 /**
@@ -8,8 +8,16 @@ import { AppConfigService } from '../config/app-config.service';
  * connection pool is ours to size and inspect rather than a black box inside the query
  * engine.
  */
+type LogOptions = {
+  adapter: PrismaPg;
+  log: [{ emit: 'event'; level: 'warn' }, { emit: 'event'; level: 'error' }];
+};
+
 @Injectable()
-export class PrismaService extends PrismaClient implements OnModuleInit, OnApplicationShutdown {
+export class PrismaService
+  extends PrismaClient<LogOptions, 'warn' | 'error'>
+  implements OnModuleInit, OnApplicationShutdown
+{
   private readonly logger = new Logger(PrismaService.name);
 
   constructor(config: AppConfigService) {
@@ -25,7 +33,22 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnAppli
       statement_timeout: 15_000,
     });
 
-    super({ adapter, log: config.isProduction ? ['warn', 'error'] : ['warn', 'error'] });
+    // Emitted as events and routed through the application logger. Printed directly,
+    // Prisma wrote unstructured "prisma:error" lines to stdout, outside the JSON log
+    // stream - including for errors the application handles on purpose, such as the
+    // unique violation that settles a concurrent idempotent request.
+    super({
+      adapter,
+      log: [
+        { emit: 'event', level: 'warn' },
+        { emit: 'event', level: 'error' },
+      ],
+    });
+
+    this.$on('warn', (event: Prisma.LogEvent) => this.logger.warn(event.message));
+    // Debug, not error: every Prisma error is also thrown to the caller, which either
+    // handles it or lets the exception filter log it with the request context attached.
+    this.$on('error', (event: Prisma.LogEvent) => this.logger.debug(event.message));
   }
 
   async onModuleInit(): Promise<void> {

@@ -65,16 +65,30 @@ export class RedisService implements OnModuleInit, OnApplicationShutdown {
   }
 
   /**
-   * A dedicated connection for BullMQ. maxRetriesPerRequest must be null or BullMQ
-   * refuses to start: its blocking reads legitimately outlive the default retry budget.
-   * The offline queue stays enabled here, because BullMQ issues commands while its own
-   * connection is still being established.
+   * A dedicated connection for a BullMQ worker. maxRetriesPerRequest must be null or
+   * BullMQ refuses to start: its blocking reads legitimately outlive any retry budget, and
+   * the offline queue lets the worker ride out a reconnect.
    */
-  createQueueConnection(label: string): Redis {
+  createWorkerConnection(label: string): Redis {
     return this.createConnection(label, {
       maxRetriesPerRequest: null,
       enableReadyCheck: false,
       enableOfflineQueue: true,
+    });
+  }
+
+  /**
+   * A dedicated connection for a BullMQ producer (a Queue).
+   *
+   * Producers used the worker settings, so while Redis was unreachable every add() sat in
+   * the offline queue with unlimited retries - and so did the HTTP request that called it,
+   * indefinitely. A producer runs on the request path and has to fail fast instead; the
+   * callers decide what a failed enqueue means.
+   */
+  createProducerConnection(label: string): Redis {
+    return this.createConnection(label, {
+      maxRetriesPerRequest: 1,
+      enableOfflineQueue: false,
     });
   }
 
@@ -117,9 +131,16 @@ export class RedisService implements OnModuleInit, OnApplicationShutdown {
    */
   async onApplicationShutdown(): Promise<void> {
     await Promise.allSettled(
-      this.connections.map((connection) =>
-        connection.status === 'end' ? Promise.resolve() : connection.quit(),
-      ),
+      this.connections.map((connection) => {
+        if (connection.status === 'end') return Promise.resolve();
+        // QUIT is a command: on a connection that never became ready it waits for a reply
+        // that will not come. Such a connection has nothing to flush, so drop it.
+        if (connection.status !== 'ready') {
+          connection.disconnect();
+          return Promise.resolve();
+        }
+        return connection.quit();
+      }),
     );
     this.logger.log('Redis connections closed');
   }

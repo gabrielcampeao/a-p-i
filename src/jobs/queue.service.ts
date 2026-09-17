@@ -19,6 +19,17 @@ import {
  * that is what makes APP_ROLE=api / APP_ROLE=worker a real deployment split rather than
  * a flag that changes nothing.
  */
+const READY_TIMEOUT_MS = 5_000;
+const ENQUEUE_TIMEOUT_MS = 3_000;
+
+function withTimeout<T>(work: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+}
+
 @Injectable()
 export class QueueService implements OnModuleInit, OnApplicationShutdown {
   private readonly logger = new Logger(QueueService.name);
@@ -29,14 +40,29 @@ export class QueueService implements OnModuleInit, OnApplicationShutdown {
     private readonly metrics: MetricsService,
   ) {}
 
-  onModuleInit(): void {
+  async onModuleInit(): Promise<void> {
     for (const name of ALL_QUEUES) {
       this.queues.set(
         name,
         new Queue(name, {
-          connection: this.redis.createQueueConnection(`queue:${name}`),
+          connection: this.redis.createProducerConnection(`queue:${name}`),
           defaultJobOptions: DEFAULT_JOB_OPTIONS,
         }),
+      );
+    }
+
+    // Producer connections do not queue commands while offline, so wait for them here,
+    // before traffic arrives - bounded, because a Redis that is down must not stop the
+    // API from serving what only needs Postgres.
+    try {
+      await withTimeout(
+        Promise.all([...this.queues.values()].map((queue) => queue.waitUntilReady())),
+        READY_TIMEOUT_MS,
+        'queues not ready',
+      );
+    } catch (error) {
+      this.logger.error(
+        `Queues unavailable at startup (${(error as Error).message}); enqueueing will fail until Redis returns`,
       );
     }
   }
@@ -60,7 +86,13 @@ export class QueueService implements OnModuleInit, OnApplicationShutdown {
     data: T,
     options: JobsOptions = {},
   ): Promise<void> {
-    await this.queue(queueName).add(jobName, data, options);
+    // Bounded as well as fail-fast: a Redis that accepts the connection but never answers
+    // must not hold a request open either.
+    await withTimeout(
+      this.queue(queueName).add(jobName, data, options),
+      ENQUEUE_TIMEOUT_MS,
+      `enqueue to "${queueName}" timed out`,
+    );
   }
 
   /**
@@ -133,7 +165,11 @@ export class QueueService implements OnModuleInit, OnApplicationShutdown {
   }
 
   async onApplicationShutdown(): Promise<void> {
-    await Promise.allSettled([...this.queues.values()].map((queue) => queue.close()));
+    await Promise.allSettled(
+      [...this.queues.values()].map((queue) =>
+        withTimeout(queue.close(), READY_TIMEOUT_MS, 'queue close timed out'),
+      ),
+    );
     this.logger.log('Queues closed');
   }
 }

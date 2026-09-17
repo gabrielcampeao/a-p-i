@@ -28,7 +28,12 @@ describe('AppModule', () => {
       .overrideProvider(PrismaService)
       .useValue({ $connect: jest.fn(), $disconnect: jest.fn(), $queryRaw: jest.fn() })
       .overrideProvider(RedisService)
-      .useValue({ client: {}, createQueueConnection: () => ({ on: jest.fn() }), ping: jest.fn() })
+      .useValue({
+        client: {},
+        createProducerConnection: () => ({ on: jest.fn() }),
+        createWorkerConnection: () => ({ on: jest.fn() }),
+        ping: jest.fn(),
+      })
       .overrideProvider(QueueService)
       .useValue({
         queue: jest.fn(),
