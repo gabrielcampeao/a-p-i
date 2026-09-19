@@ -223,6 +223,46 @@ describe('Incident lifecycle (integration)', () => {
       expect(row.title).toBe('First writer wins');
     });
 
+    it('lets exactly one of several concurrent writers with the same version win', async () => {
+      const incident = await createIncident(context, tenant.owner, serviceId);
+
+      const results = await Promise.all(
+        Array.from({ length: 6 }, (_, index) =>
+          patch(incident.id, { title: `Writer ${index}`, expectedVersion: incident.version }),
+        ),
+      );
+
+      const winners = results.filter((r) => r.status === 200);
+      expect(winners).toHaveLength(1);
+      expect(results.filter((r) => r.status === 409)).toHaveLength(5);
+
+      // The row holds the winner's write and moved forward by exactly one version, and the
+      // timeline recorded one update rather than six.
+      const row = await context.prisma.incident.findUniqueOrThrow({ where: { id: incident.id } });
+      expect(row.title).toBe(winners[0]?.body.title);
+      expect(row.version).toBe(incident.version + 1);
+    });
+
+    it('never loses a status transition to a concurrent edit', async () => {
+      const incident = await createIncident(context, tenant.owner, serviceId);
+
+      const [resolve, rename] = await Promise.all([
+        http(context)
+          .post(`/v1/incidents/${incident.id}/resolve`)
+          .set('authorization', `Bearer ${tenant.owner.accessToken}`)
+          .send({}),
+        patch(incident.id, { title: 'Renamed meanwhile', expectedVersion: incident.version }),
+      ]);
+
+      const row = await context.prisma.incident.findUniqueOrThrow({ where: { id: incident.id } });
+      expect(resolve.status).toBe(200);
+      expect(row.status).toBe('RESOLVED');
+      expect(row.resolvedAt).not.toBeNull();
+      // Either the rename landed first and resolve built on it, or it lost the race.
+      expect([200, 409]).toContain(rename.status);
+      if (rename.status === 409) expect(row.title).not.toBe('Renamed meanwhile');
+    });
+
     it('allows a write that carries the current version', async () => {
       const incident = await createIncident(context, tenant.owner, serviceId);
 

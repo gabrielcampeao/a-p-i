@@ -238,6 +238,34 @@ describe('Queues and workers against real Redis (integration)', () => {
     }
   }, 30_000);
 
+  it('relays each event exactly once when several relays run at the same moment', async () => {
+    await registerWebhook();
+    const service = await createService(context, tenant.owner);
+    const incidents = [];
+    for (let i = 0; i < 12; i += 1) incidents.push(await openIncident(service.id));
+
+    // Three relays at once, on top of the repeatable tick that is also running. The claim
+    // is FOR UPDATE SKIP LOCKED, so they must take disjoint batches.
+    const { OutboxRelayWorker } = await import('../../src/jobs/workers/outbox-relay.worker');
+    const relay = context.app.get(OutboxRelayWorker) as unknown as {
+      process: (job: unknown) => Promise<void>;
+    };
+    await Promise.all([relay.process({}), relay.process({}), relay.process({})]);
+
+    await eventually(
+      () => Promise.resolve(captured.length >= incidents.length),
+      'every incident to be delivered',
+    );
+    // Give any duplicate time to show up before asserting there is none.
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+
+    const deliveredIds = captured.map(
+      (request) => (JSON.parse(request.body) as { data: { id: string } }).data.id,
+    );
+    expect(deliveredIds.sort()).toEqual(incidents.map((incident) => incident.id).sort());
+    expect(await context.prisma.webhookDelivery.count()).toBe(incidents.length);
+  }, 40_000);
+
   it('escalates a SEV1 incident through the real escalation and notification queues', async () => {
     const policy = await http(context)
       .post('/v1/escalation-policies')
