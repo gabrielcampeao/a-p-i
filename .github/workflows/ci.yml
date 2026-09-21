@@ -90,11 +90,19 @@ jobs:
       - run: npm ci
       - run: npx prisma generate
 
+      - run: npx prisma validate
+
       - name: Apply migrations
         # migrate deploy, not db push: this proves the committed migration files actually
         # produce the schema the code expects, which is the thing that will run in
         # production.
         run: npx prisma migrate deploy
+
+      - name: Fail if the schema has changes no migration captures
+        # Compares the migrated database with schema.prisma. A model change committed
+        # without its migration passes every test that uses a generated client, and then
+        # fails in production on the first query that touches the missing column.
+        run: npx prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
 
       - name: Unit tests with coverage
         run: npm run test:cov
