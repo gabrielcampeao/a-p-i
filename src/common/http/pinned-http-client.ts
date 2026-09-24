@@ -106,8 +106,12 @@ export class PinnedHttpClient {
           headers: options.headers ?? {},
           timeout: timeoutMs,
           // Sending the hostname as SNI/Host while dialling the pinned IP keeps TLS
-          // verification and virtual hosting working.
-          servername: safe.url.protocol === 'https:' ? safe.url.hostname : undefined,
+          // verification and virtual hosting working. SNI may not carry an IP address
+          // (RFC 6066), so an IP-literal URL sends none.
+          servername:
+            safe.url.protocol === 'https:' && !isIP(safe.url.hostname.replace(/^\[|\]$/g, ''))
+              ? safe.url.hostname
+              : undefined,
           lookup: pinnedLookup(pinnedAddress, allowPrivateTargets),
         },
         (res) => {
