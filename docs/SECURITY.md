@@ -103,11 +103,38 @@ update. The loser is treated as replay, which is correct.
 A validly signed token whose session row no longer exists is treated the same way — the
 only way to hold one is to have captured it.
 
+**Rotation and revocation are serialised per user.** Under `READ COMMITTED`, an `UPDATE`
+does not see a row inserted by a transaction that commits after the update's snapshot was
+taken. A logout racing a refresh could therefore revoke the chain and still leave the child
+the refresh had just appended live. Rotation now takes `SELECT … FROM users … FOR SHARE`
+and every revocation takes `FOR UPDATE` before running its `UPDATE` as a fresh statement.
+`test/integration/auth-sessions.spec.ts` races the two; with the lock removed the test fails
+on every run.
+
+### Logout only revokes the caller's own sessions
+
+`POST /v1/auth/logout` takes a refresh token in the body. Ownership comes from the
+authenticated principal, never from that token: the signed `sub` claim and the stored
+session row must both belong to the caller, and the revoking `UPDATE` carries `user_id` in
+its `WHERE` clause as well. A token that is malformed, expired, already revoked or someone
+else's gets the same `204` and changes nothing — the response must not become an oracle for
+whether another user's token is live — and only a real revocation is audited. Before this
+was fixed, any signed-in user holding another user's refresh token could end that user's
+session, across organizations (finding F8).
+
 ### Immediate revocation without a blocklist
 
-`users.tokens_valid_from` is moved forward on password reset and on "sign out everywhere".
-Any access token whose `iat` predates it is rejected. This gives immediate revocation
-without maintaining a token blocklist that every request would have to consult.
+Every access token carries the id of the session that issued it (`sid`), and the
+authentication guard reads that session on every request — one primary-key lookup,
+alongside the membership read it already did. A revoked session, a session belonging to a
+different user, or a session signed into a different organization than the token names is
+rejected. Logout, "sign out everywhere", password reset and refresh-reuse detection
+therefore take effect on access tokens immediately and exactly.
+
+`users.tokens_valid_from` is kept as a second, independent check. On its own it was not
+exact: `iat` has whole-second resolution, and the second of slack it needs let a token
+issued in the ~2 seconds before a revocation outlive it for its whole lifetime. The
+integration tests caught that the first time they ran against a real database.
 
 ---
 
@@ -166,8 +193,22 @@ a team, naming an escalation target: each verifies the referenced row belongs to
 caller's tenant. The foreign key alone would happily allow a cross-tenant reference, and
 an escalation policy naming a stranger would page them about another company's outage.
 
+**Joining an organization requires the account holder's consent.** Inviting an address
+that has no account creates one and returns a one-time password. Inviting an address that
+already has an account creates a pending invitation, which only that person can accept or
+decline, signed in as themselves (`/v1/invitations`). It used to create the membership
+immediately, so any admin could attach any account they could name by email, learn its user
+id, and page it through an escalation policy.
+
+**A session stays in the organization it was signed into.** `sessions.organization_id`
+records it, refresh keeps issuing tokens for it, and removal from that organization ends
+the session on its next refresh. Refresh used to re-select the user's oldest membership,
+silently moving anyone signed into a second organization back into their first.
+
 `test/e2e/tenant-isolation.spec.ts` enumerates everything one organization owns and points
 a second organization at every id, on every endpoint that accepts one.
+`test/integration/memberships.spec.ts` and `test/integration/failed-jobs.spec.ts` cover
+invitations, multi-organization sessions, the dead-letter API and the audit trail.
 
 ---
 
@@ -216,13 +257,43 @@ Hostname checks alone are useless. An attacker controls DNS for their own domain
    re-validating it correctly is harder than refusing.
 6. **Responses are capped** at 8 KiB, so a misbehaving endpoint cannot fill the database.
 
-Blocked ranges include loopback, RFC 1918 private space, link-local (169.254/16, which is
-where cloud metadata lives), carrier-grade NAT, multicast, reserved space, and the IPv6
-equivalents — including IPv4-mapped forms like `::ffff:127.0.0.1`, which are a standard way
-to smuggle a blocked IPv4 address past a naive IPv6 check.
+7. **Every request has an overall deadline**, not only a socket idle timeout. A receiver
+   that trickles one byte every few seconds never trips an idle timeout and would otherwise
+   hold a worker for as long as it liked.
+
+**Addresses are classified by numeric value, never by spelling.** An IPv6 address has many
+textual forms, and the WHATWG URL parser rewrites them before validation runs:
+`http://[::ffff:127.0.0.1]/` reaches the check as `::ffff:7f00:1`. The first implementation
+pattern-matched the dotted spelling of an IPv4-mapped address, so loopback, cloud metadata
+and private IPv4 targets were reachable through webhook URLs (finding F9, High). The
+validator now parses every address to its 128-bit value.
+
+IPv4 blocks: this-network, RFC 1918, carrier-grade NAT, loopback, link-local
+(169.254/16, cloud metadata), IETF protocol assignments, documentation ranges, the 6to4
+relay anycast range, benchmarking, multicast and reserved/broadcast.
+
+IPv6 blocks: loopback, unspecified, IPv4-mapped addresses judged as the IPv4 address they
+carry, IPv4-compatible (`::/96`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), discard, Teredo,
+IETF protocol assignments, documentation (`2001:db8::/32`, `3fff::/20`), 6to4 (`2002::/16`),
+SRv6 SIDs, unique-local, link-local, site-local and multicast — and anything outside global
+unicast (`2000::/3`). The transition prefixes are refused outright: depending on the network
+they route straight to the IPv4 address embedded in them.
+
+Alternate IPv4 notations (`http://2130706433/`, `http://0x7f.1/`, `http://0177.0.0.1/`,
+percent-encoded octets) need no special handling: the URL parser canonicalises them to
+dotted decimal, and the canonical form is what is classified and what is dialled.
+A trailing dot (`localhost.`) is stripped before the hostname blocklist is consulted.
+`test/unit/url-safety.spec.ts` feeds every one of these through `assertSafeUrl` as raw URLs.
+
+**Pinning works on current Node.** Since Node 20, sockets default to `autoSelectFamily`,
+which calls the custom `lookup` with `{ all: true }` and expects an array. The pinned
+lookup answered with the single-address form, so every delivery to a hostname URL failed
+with `Invalid IP address: undefined`. `test/unit/pinned-http-client.spec.ts` opens real
+sockets so that cannot regress silently.
 
 `ALLOW_PRIVATE_WEBHOOK_TARGETS` exists so a local webhook receiver works during
-development. The configuration schema **refuses to start in production** with it enabled.
+development. It skips the range checks, not resolution, so connections are pinned in every
+mode. The configuration schema **refuses to start in production** with it enabled.
 
 ---
 
@@ -371,6 +442,30 @@ is still persisted on `alerts.source`, so nothing is lost for querying.
 
 ## Review findings
 
+### 2026-09 remediation review
+
+The first review below ran without executing the integration and end-to-end suites. The
+second pass ran all of them against real PostgreSQL 16 and Redis 7, and that found defects
+the first pass had marked sound — including in areas listed under "reviewed and found
+sound". Every one is fixed and covered by a test that fails on the old code. The full
+write-up, with evidence and remaining risks, is in
+[`docs/security-audit/remediation-report.md`](security-audit/remediation-report.md); the
+original audit report is kept unchanged alongside it.
+
+Security: SSRF bypass through normalised IPv6 forms (F9, High); logout revoking sessions
+it did not own (F8); access tokens surviving revocation by up to their full lifetime; a
+logout/refresh race leaving a live session; non-consensual organization membership.
+
+Correctness and reliability: every escalation, escalation notification and relay-driven
+webhook enqueue threw on an invalid BullMQ job id; webhook delivery to hostnames failed on
+Node 24; an outbox lock-wait stall; exhausted deliveries retried forever; dead letters
+invisible to their tenant; escalation lost after a partial failure; incident creation
+answering 500 after committing; requests and shutdown hanging while Redis was unreachable;
+refresh switching organizations; duplicate failed-job replays; a Redis command client that
+rejected its first command after every boot; resources closed before workers drained.
+
+### Initial review
+
 A review pass over the finished code found four defects, all fixed and covered by tests.
 
 **API key parsing rejected most valid keys.** `rawKey.split('_')` expected exactly three
@@ -395,7 +490,10 @@ the parser's own message, which can echo body content back to the caller.
 throw on invalid input; it ignores characters outside the alphabet. The branch was removed
 rather than covered by a test that could never fail.
 
-### Reviewed and found sound
+### Reviewed and found sound (initial review)
+
+This list is kept as it was written. Two entries in it — SSRF and refresh reuse — were
+later found to have real gaps; see the remediation review above.
 
 IDOR (404 everywhere, verified per endpoint by E2E tests) · broken access control
 (deny-by-default, permission matrix) · SQL injection (parameterised throughout) · command

@@ -447,6 +447,11 @@ Referenced ids in request bodies are checked too. Assigning an incident to a use
 service to a team, verifies that the referenced row belongs to the caller's tenant — the
 foreign key alone would happily allow a cross-tenant reference.
 
+Accounts can belong to several organizations. Inviting an address that already has an
+account creates a pending invitation the account holder accepts at `/v1/invitations`;
+nobody is added to an organization without agreeing to it. A session records the
+organization it was signed into and stays there across refreshes.
+
 `test/e2e/tenant-isolation.spec.ts` enumerates everything one organization owns and points
 a second organization at every id, on every endpoint that accepts one.
 
@@ -473,10 +478,20 @@ secret that rode along on a job.
 
 Every job is idempotent, because at-least-once delivery means they genuinely do run twice:
 
-- Escalation advances on a conditional `UPDATE` of `(round, level)`, which only ever moves
-  forward. A replayed job matches nothing and exits without paging anyone.
-- Webhook delivery converges on one `WebhookDelivery` row per `(endpoint, event)`.
-- Producers pass deterministic `jobId`s, so BullMQ rejects a duplicate enqueue outright.
+- Escalation advances on a conditional `UPDATE` of `(round, level)`, committed together with
+  its timeline entry and outbox event. A replayed job matches nothing and exits without
+  paging anyone; a retry of a rung whose transaction already committed resumes only the
+  idempotent steps after it.
+- Webhook delivery converges on one `WebhookDelivery` row per `(endpoint, event)`. The last
+  failed attempt marks the delivery `FAILED`, so the maintenance sweep never re-queues it.
+- Producers pass deterministic job ids built by `src/jobs/job-id.ts`, so a duplicate enqueue
+  is ignored. BullMQ rejects ids containing `:` in most shapes; building ids by hand is how
+  every escalation enqueue once failed, so nothing else constructs them.
+
+Postgres is the source of truth and Redis is not. With Redis unreachable, readiness reports
+it, requests that only need Postgres keep working, producers fail fast rather than hanging
+the request, and an incident still commits — the maintenance sweep re-arms any escalation
+that could not be queued.
 
 ---
 
@@ -537,7 +552,10 @@ npm run lint && npm run typecheck && npm run build
 ```
 
 Integration and E2E need the datastores running (`docker compose up -d postgres redis`)
-and a migrated test database:
+and a migrated test database. Nothing in them is mocked except, in most suites, the queue
+producer; `test/integration/queues.spec.ts` runs the real BullMQ workers (on Redis database
+2) and `test/integration/redis-outage.spec.ts` runs the API against a Redis that never
+answers:
 
 ```bash
 export DATABASE_URL='postgresql://sentinelops:sentinelops@localhost:5432/sentinelops_test?schema=public'
@@ -633,6 +651,12 @@ interesting than one that knows where its edges are.
 - **Single-region assumptions.** No read replicas, no partitioning. Both are the right next
   step once alert volume justifies them — see [ADR-0010](docs/DECISIONS.md).
 - **The rate limiter fails open.** A deliberate trade-off, documented, metered and logged.
+- **Webhook secret encryption is keyed from `WEBHOOK_SIGNING_SECRET`.** Rotating that
+  variable makes existing endpoint secrets undecryptable; there is no re-encryption
+  migration.
+- **Duplicate suppression for escalation notifications relies on BullMQ retaining the
+  completed job** (up to an hour or 1,000 jobs). A duplicate escalation job arriving after
+  that window could page twice.
 
 ---
 

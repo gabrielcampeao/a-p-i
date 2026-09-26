@@ -64,7 +64,38 @@ should not.
 If the account belongs to more than one organization, login returns 400
 `ORGANIZATION_CONTEXT_REQUIRED` listing the available slugs; retry with
 `organizationSlug`. Picking one silently would sign the user into the wrong tenant, which
-is the kind of mistake only noticed after they have changed something.
+is the kind of mistake only noticed after they have changed something. Refresh keeps the
+organization the session was signed into.
+
+Signing out:
+
+```http
+POST /v1/auth/logout           # ends the chain of the refresh token in the body
+Authorization: Bearer <access token>
+{ "refreshToken": "..." }
+
+204 No Content
+```
+
+Only a chain belonging to the authenticated user is revoked. A malformed, expired, already
+revoked or someone else's token also returns 204 and changes nothing. The access token of
+the session that signed out stops working immediately. `POST /v1/auth/logout-all` ends
+every session for the user.
+
+### Invitations
+
+Adding a member whose email has no account creates the account and returns a one-time
+password. Adding one who already has an account returns `{ "status": "invited" }` and
+creates a pending invitation, valid for seven days, which only that person can act on:
+
+```http
+GET    /v1/invitations               # pending invitations for the signed-in account
+POST   /v1/invitations/:id/accept    # 201 { "organizationId": "..." }
+DELETE /v1/invitations/:id           # decline, 204
+```
+
+Unknown, expired and other people's invitations all return 404. API keys are refused.
+After accepting, sign in with the new organization's slug to get tokens for it.
 
 ### Machines
 

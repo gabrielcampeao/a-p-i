@@ -32,7 +32,8 @@ the right answer for a compliance regime that demands it.
 
 ```
 Organization
-├── Membership ──── User ──── Session                (refresh token chain)
+├── Membership ──── User ──── Session                (refresh token chain, per organization)
+├── Invitation ───── User                             (pending consent to join)
 │                      ├───── PasswordResetToken
 │                      └───── EmailVerificationToken
 ├── Team ─────────── TeamMember
@@ -59,6 +60,8 @@ Organization
 | --- | --- | --- |
 | `users` | `tokens_valid_from` | Invalidates access tokens already in circulation, with no blocklist |
 | `sessions` | `family`, `parent_session_id`, `rotated_at` | The rotation chain that makes reuse detectable |
+| `sessions` | `organization_id` | The organization the chain was signed into; refresh keeps it |
+| `invitations` | `organization_id`, `user_id`, `expires_at` | An offer an existing account must accept |
 | `incidents` | `number` | Per-tenant sequence, rendered as `INC-42` |
 | `incidents` | `active_dedup_key` | Fingerprint held while open; see below |
 | `incidents` | `version` | Optimistic concurrency |
@@ -180,13 +183,21 @@ npx prisma migrate status                    # what is applied where
 npm run db:reset                             # drop, re-migrate, re-seed (local only)
 ```
 
-Two migrations ship:
+Three migrations ship:
 
 1. **`20260101000000_init`** — tables, enums, foreign keys, indexes. Generated with
    `prisma migrate diff --from-empty`, which needs no database connection.
 2. **`20260101000100_domain_invariants`** — the CHECK constraints, the numbering function
    and the audit trigger. Hand-written, because Prisma's schema language cannot express
    any of them.
+3. **`20260915000000_session_organization_and_invitations`** — `sessions.organization_id`
+   and the `invitations` table, from the 2026-09 remediation review. The column is nullable:
+   rows that predate it are pinned on their next refresh when the user has exactly one
+   membership, and otherwise have to sign in again.
+
+CI applies the migrations to an empty database and then runs
+`prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code`,
+so a schema change committed without its migration fails the build.
 
 Prisma does not introspect CHECK constraints, functions or triggers, so the second
 migration causes no drift.

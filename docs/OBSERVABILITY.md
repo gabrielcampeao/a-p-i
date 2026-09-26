@@ -116,6 +116,7 @@ sentinelops_incidents_created_total{severity,origin}
 sentinelops_incident_transitions_total{from,to}
 sentinelops_alerts_ingested_total{source,outcome}       source normalised to a fixed set
 sentinelops_escalations_total{level}
+sentinelops_escalation_schedule_failures_total          incident committed without a job
 ```
 
 `source` is normalised to `prometheus | alertmanager | datadog | grafana | cloudwatch |
@@ -146,6 +147,11 @@ sentinelops_rate_limited_total{policy}
 sentinelops_dependency_up{dependency}                   1 healthy, 0 unhealthy
 sentinelops_database_query_duration_seconds_bucket{operation,le}
 ```
+
+`reason` is a fixed set chosen in code, including `session_revoked` (an access token whose
+session was revoked), `token_superseded`, `refresh_reuse`, `refresh_unknown` and
+`logout_foreign_token` (an authenticated user presented someone else's refresh token to
+logout - worth investigating, since it means that token was obtained somehow).
 
 `auth_failures_total{reason="refresh_reuse"}` deserves its own alert. It fires when a
 refresh token is replayed after rotation, which means a token leaked. It should normally be
@@ -197,6 +203,8 @@ Symptoms, not causes. These are the ones worth waking someone for.
 | Dependency down | `dependency_up == 0 for 2m` | Postgres or Redis unreachable |
 | Queue backlog | `queue_depth{state="waiting"} > 1000 for 10m` | Workers are not keeping up |
 | Escalation backlog | `queue_depth{queue="escalation",state="waiting"} > 50` | **Nobody is being paged.** Page. |
+| Escalation not scheduled | `increase(escalation_schedule_failures_total[5m]) > 0` | Redis refused the job; the sweep re-arms it within a minute or two, but a sustained rate means paging is degraded |
+| Escalation dead letters | `increase(dead_letter_jobs_total{queue=~"escalation\|notifications"}[15m]) > 0` | A page was permanently lost. Page. |
 | Dead letters | `increase(dead_letter_jobs_total[1h]) > 0` | Work was permanently lost |
 | Webhook failures | `rate(webhook_deliveries_total{outcome!="delivered"}[10m]) > 0.5` | Customers are not being notified |
 | Deduplication broken | `rate(alerts_ingested_total{outcome="created"}[10m])` spiking | A pager storm is starting |
