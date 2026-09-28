@@ -1,5 +1,10 @@
 import { promises as dns } from 'node:dns';
-import { assertSafeUrl, classifyBlockedIp, UnsafeUrlError } from '../../src/common/http/url-safety';
+import {
+  assertSafeUrl,
+  classifyBlockedIp,
+  ipv6ToBigInt,
+  UnsafeUrlError,
+} from '../../src/common/http/url-safety';
 
 jest.mock('node:dns', () => ({
   promises: { lookup: jest.fn() },
@@ -141,6 +146,33 @@ describe('URL safety', () => {
     it('reports a non-address as not an IP', () => {
       expect(classifyBlockedIp('hooks.example.com')).toBe('not an IP address');
       expect(classifyBlockedIp('')).toBe('not an IP address');
+    });
+  });
+
+  describe('ipv6ToBigInt', () => {
+    it.each([
+      ['::', 0n],
+      ['::1', 1n],
+      ['::ffff:127.0.0.1', 0xffff7f000001n],
+      ['::ffff:7f00:1', 0xffff7f000001n],
+      ['0:0:0:0:0:ffff:7f00:0001', 0xffff7f000001n],
+      ['FE80::1%eth0', 0xfe800000000000000000000000000001n],
+      ['1:2:3:4:5:6:7:8', 0x00010002000300040005000600070008n],
+    ])('parses %s to its numeric value', (address, expected) => {
+      expect(ipv6ToBigInt(address)).toBe(expected);
+    });
+
+    it.each([
+      ['more than one elision', '1::2::3'],
+      ['an elision with nothing to elide', '1:2:3:4::5:6:7:8'],
+      ['too few groups', '1:2:3:4:5:6:7'],
+      ['too many groups', '1:2:3:4:5:6:7:8:9'],
+      ['a group that is not hex', '::g'],
+      ['a group that is too long', '::12345'],
+      ['an out-of-range embedded IPv4 octet', '::ffff:256.0.0.1'],
+      ['an empty string', ''],
+    ])('refuses %s rather than guessing', (_label, address) => {
+      expect(ipv6ToBigInt(address)).toBeNull();
     });
   });
 

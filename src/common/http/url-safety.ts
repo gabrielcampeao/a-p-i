@@ -83,8 +83,12 @@ function classifyIpv4(address: string): string | null {
  * `0:0:0:0:0:ffff:7f00:0001` are the same address - and the WHATWG URL parser rewrites
  * `[::ffff:127.0.0.1]` to `[::ffff:7f00:1]` before this code sees it. The previous check
  * pattern-matched the dotted spelling and was bypassable from any URL.
+ *
+ * Exported for tests: classifyBlockedIp only calls it after isIP() has accepted the input,
+ * so its refusal paths are otherwise unreachable - and they are exactly the paths that
+ * must not quietly produce a number.
  */
-function ipv6ToBigInt(address: string): bigint | null {
+export function ipv6ToBigInt(address: string): bigint | null {
   let text = (address.split('%')[0] ?? '').toLowerCase();
 
   // A trailing dotted quad occupies the last two groups.
