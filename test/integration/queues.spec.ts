@@ -247,8 +247,10 @@ describe('Queues and workers against real Redis (integration)', () => {
     // Three relays at once, on top of the repeatable tick that is also running. The claim
     // is FOR UPDATE SKIP LOCKED, so they must take disjoint batches.
     const { OutboxRelayWorker } = await import('../../src/jobs/workers/outbox-relay.worker');
-    const relay = context.app.get(OutboxRelayWorker);
-    await Promise.all([relay.process({}), relay.process({}), relay.process({})]);
+    const worker = context.app.get(OutboxRelayWorker);
+    // process() is protected; the relay ignores its job argument.
+    const relay = (Reflect.get(worker, 'process') as (job: unknown) => Promise<void>).bind(worker);
+    await Promise.all([relay({}), relay({}), relay({})]);
 
     await eventually(
       () => Promise.resolve(captured.length >= incidents.length),
