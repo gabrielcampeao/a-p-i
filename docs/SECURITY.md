@@ -449,7 +449,7 @@ second pass ran all of them against real PostgreSQL 16 and Redis 7, and that fou
 the first pass had marked sound — including in areas listed under "reviewed and found
 sound". Every one is fixed and covered by a test that fails on the old code. The full
 write-up, with evidence and remaining risks, is in
-[`docs/security-audit/remediation-report.md`](security-audit/remediation-report.md); the
+[`docs/security-audit/relatorio-remediacao-seguranca.md`](security-audit/relatorio-remediacao-seguranca.md) (pt-BR, with a PDF rendering); the
 original audit report is kept unchanged alongside it.
 
 Security: SSRF bypass through normalised IPv6 forms (F9, High); logout revoking sessions
