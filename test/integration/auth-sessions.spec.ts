@@ -6,7 +6,6 @@ import {
   type TestContext,
 } from '../helpers/test-app';
 import { JwtService } from '@nestjs/jwt';
-import { SessionService } from '../../src/auth/session.service';
 import { TokenService } from '../../src/auth/token.service';
 import { AppConfigService } from '../../src/config/app-config.service';
 import {
@@ -314,48 +313,9 @@ describe('Sessions and refresh rotation (integration)', () => {
       );
     });
 
-    it('never leaves a live chain when logout races refresh', async () => {
-      // Whichever wins, the user logged out, so nothing in the family may remain usable.
-      // Without the user-row lock, a child appended by the refresh after logout's UPDATE
-      // took its snapshot survived the logout. Repeated to give the interleaving a chance.
-      for (let round = 0; round < 10; round += 1) {
-        const device = await login(tenant.owner.email, tenant.slug);
-
-        const [out, rotated] = await Promise.all([
-          logout(device.accessToken, device.refreshToken),
-          refresh(device.refreshToken),
-        ]);
-        expect(out.status).toBe(204);
-
-        if (rotated.status === 200) {
-          const child = rotated.body.refreshToken as string;
-          const again = await refresh(child).expect(401);
-          expect(again.body.code).toBe('SESSION_REVOKED');
-        } else {
-          expect(rotated.status).toBe(401);
-        }
-      }
-
-      // Only the registration session, which never logged out, is still live.
-      expect(await liveSessions(tenant.owner.userId)).toBe(1);
-    });
-
-    it('never leaves a live session when a password reset races refresh', async () => {
-      const sessions = context.app.get(SessionService);
-      for (let round = 0; round < 10; round += 1) {
-        const device = await login(tenant.owner.email, tenant.slug);
-
-        const [, rotated] = await Promise.all([
-          sessions.revokeAllForUser(tenant.owner.userId, 'password_reset'),
-          refresh(device.refreshToken),
-        ]);
-
-        if (rotated.status === 200) {
-          await refresh(rotated.body.refreshToken as string).expect(401);
-        }
-        expect(await liveSessions(tenant.owner.userId)).toBe(0);
-      }
-    });
+    // Logout, logout-all and password reset racing a refresh are covered with a forced
+    // interleaving in session-races.spec.ts; a Promise.all loop here passed with the lock
+    // removed.
 
     it('ends only the device that logged out, leaving other sessions alive', async () => {
       const laptop = await login(tenant.owner.email, tenant.slug);
