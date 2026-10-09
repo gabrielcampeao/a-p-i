@@ -25,22 +25,23 @@ model Organization {
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
-  memberships        Membership[]
-  services           Service[]
-  teams              Team[]
-  incidents          Incident[]
-  alerts             Alert[]
-  escalationPolicies EscalationPolicy[]
-  runbooks           Runbook[]
-  postmortems        Postmortem[]
-  webhooks           Webhook[]
-  apiKeys            ApiKey[]
-  auditLogs          AuditLog[]
-  idempotencyKeys    IdempotencyKey[]
-  outboxEvents       OutboxEvent[]
-  failedJobs         FailedJob[]
-  sessions           Session[]
-  invitations        Invitation[]
+  memberships            Membership[]
+  services               Service[]
+  teams                  Team[]
+  incidents              Incident[]
+  alerts                 Alert[]
+  escalationPolicies     EscalationPolicy[]
+  runbooks               Runbook[]
+  postmortems            Postmortem[]
+  webhooks               Webhook[]
+  apiKeys                ApiKey[]
+  auditLogs              AuditLog[]
+  idempotencyKeys        IdempotencyKey[]
+  outboxEvents           OutboxEvent[]
+  failedJobs             FailedJob[]
+  notificationDeliveries NotificationDelivery[]
+  sessions               Session[]
+  invitations            Invitation[]
 
   @@map("organizations")
 }
@@ -735,6 +736,36 @@ enum FailedJobStatus {
   FAILED
   RETRIED
   DISCARDED
+}
+
+enum NotificationDeliveryStatus {
+  SENDING
+  SENT
+}
+
+/// Durable suppression of duplicate notifications.
+///
+/// A worker claims the dedupe key before sending and marks it SENT afterwards, so a
+/// retried, re-delivered or re-enqueued job for the same logical notification does not
+/// page the same person twice. BullMQ's job-id deduplication alone only lasts as long as
+/// Redis retains the completed job.
+model NotificationDelivery {
+  id             String                     @id @default(uuid()) @db.Uuid
+  organizationId String                     @map("organization_id") @db.Uuid
+  dedupeKey      String                     @unique @map("dedupe_key")
+  userId         String                     @map("user_id") @db.Uuid
+  incidentId     String                     @map("incident_id") @db.Uuid
+  reason         String
+  status         NotificationDeliveryStatus @default(SENDING)
+  attempts       Int                        @default(1)
+  claimedAt      DateTime                   @default(now()) @map("claimed_at")
+  sentAt         DateTime?                  @map("sent_at")
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, claimedAt])
+  @@index([status, sentAt])
+  @@map("notification_deliveries")
 }
 
 /// Dead-letter records for jobs that exhausted their retries. Payloads are stored

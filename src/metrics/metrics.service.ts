@@ -105,6 +105,13 @@ export class MetricsService {
     registers: [this.registry],
   });
 
+  readonly notifications = new Counter({
+    name: 'sentinelops_notifications_total',
+    help: 'Notification attempts, by reason and outcome (sent, duplicate, failed).',
+    labelNames: ['reason', 'outcome'] as const,
+    registers: [this.registry],
+  });
+
   readonly webhookDeliveries = new Counter({
     name: 'sentinelops_webhook_deliveries_total',
     help: 'Outbound webhook attempts, by outcome.',

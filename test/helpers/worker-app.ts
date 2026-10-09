@@ -17,16 +17,20 @@ import type { TestContext } from './test-app';
  */
 export async function createWorkerApp(
   env: Record<string, string> = {},
+  options: { flushRedis?: boolean } = {},
 ): Promise<TestContext & { redisUrl: string }> {
   // A Redis database of its own, so queues left behind by this suite cannot be picked up
   // by anything else and a flush here cannot disturb another suite.
   const redisUrl = withRedisDatabase(process.env.REDIS_URL ?? 'redis://127.0.0.1:6379/1', 2);
   Object.assign(process.env, { APP_ROLE: 'all', REDIS_URL: redisUrl, ...env });
 
-  const flush = new Redis(redisUrl, { lazyConnect: true, maxRetriesPerRequest: 1 });
-  await flush.connect();
-  await flush.flushdb();
-  await flush.quit();
+  // Not flushed when simulating a restart: surviving in Redis is the point.
+  if (options.flushRedis !== false) {
+    const flush = new Redis(redisUrl, { lazyConnect: true, maxRetriesPerRequest: 1 });
+    await flush.connect();
+    await flush.flushdb();
+    await flush.quit();
+  }
 
   const { Test } = await import('@nestjs/testing');
   const { AppModule } = await import('../../src/app.module');

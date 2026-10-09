@@ -266,7 +266,8 @@ describe('Queues and workers against real Redis (integration)', () => {
     expect(await context.prisma.webhookDelivery.count()).toBe(incidents.length);
   }, 40_000);
 
-  it('escalates a SEV1 incident through the real escalation and notification queues', async () => {
+  /** A policy paging the tenant owner at level one, and a service using it. */
+  const serviceWithPolicy = async () => {
     const policy = await http(context)
       .post('/v1/escalation-policies')
       .set(auth())
@@ -275,32 +276,39 @@ describe('Queues and workers against real Redis (integration)', () => {
         levels: [{ delayMinutes: 5, targets: [{ type: 'USER', userId: tenant.owner.userId }] }],
       })
       .expect(201);
-    const service = await createService(context, tenant.owner, {
-      escalationPolicyId: policy.body.id as string,
+    return createService(context, tenant.owner, { escalationPolicyId: policy.body.id as string });
+  };
+
+  const escalationPage = (incidentId: string) =>
+    context.prisma.notificationDelivery.findFirst({
+      where: { incidentId, userId: tenant.owner.userId, reason: 'escalation', status: 'SENT' },
     });
+
+  const services = async () => {
+    const { QueueService } = await import('../../src/jobs/queue.service');
+    const { NotificationTransport } = await import('../../src/jobs/notification-transport');
+    const { EscalationService } = await import('../../src/escalation/escalation.service');
+    return {
+      queues: context.app.get(QueueService),
+      transport: context.app.get(NotificationTransport),
+      escalation: context.app.get(EscalationService),
+    };
+  };
+
+  it('escalates a SEV1 incident through the real escalation and notification queues', async () => {
+    const { queues, transport } = await services();
+    const send = jest.spyOn(transport, 'send');
+    const service = await serviceWithPolicy();
 
     // Used to be a 500: scheduling threw on the job id after the incident committed.
     const incident = await openIncident(service.id, 'SEV1');
 
-    await eventually(
-      () =>
-        context.prisma.incident.findFirst({
-          where: { id: incident.id, escalationLevel: 1 },
-        }),
-      'the incident to escalate to level one',
-    );
-
-    const { QueueService } = await import('../../src/jobs/queue.service');
-    const { jobId } = await import('../../src/jobs/job-id');
-    const notifications = context.app.get(QueueService).queue('notifications');
-    const notifyId = jobId('notify', incident.id, 0, 1, tenant.owner.userId);
-    await eventually(
-      async () => (await notifications.getJob(notifyId))?.finishedOn,
-      'the escalation notification to be processed',
-    );
+    await eventually(() => escalationPage(incident.id), 'the escalation page to be sent');
+    expect(send).toHaveBeenCalledTimes(1);
 
     // A duplicate delivery of the same rung - BullMQ is at-least-once - pages nobody.
-    const escalations = context.app.get(QueueService).queue('escalation');
+    const { jobId } = await import('../../src/jobs/job-id');
+    const escalations = queues.queue('escalation');
     await escalations.add(
       'escalate-incident',
       { incidentId: incident.id, organizationId: tenant.organizationId, level: 1, round: 0 },
@@ -311,12 +319,224 @@ describe('Queues and workers against real Redis (integration)', () => {
       'the duplicate escalation job to finish',
     );
 
-    const escalated = await context.prisma.incidentTimelineEvent.count({
-      where: { incidentId: incident.id, type: 'ESCALATED' },
-    });
-    expect(escalated).toBe(1);
+    expect(
+      await context.prisma.incidentTimelineEvent.count({
+        where: { incidentId: incident.id, type: 'ESCALATED' },
+      }),
+    ).toBe(1);
+    expect(send).toHaveBeenCalledTimes(1);
     expect(await context.prisma.failedJob.count()).toBe(0);
+    send.mockRestore();
   }, 30_000);
+
+  it('still pages after a failure between advancing the rung and paging', async () => {
+    // The regression: the rung's advance committed, a later step failed, and BullMQ's retry
+    // found the level already raised, took itself for a duplicate and exited. The incident
+    // showed as escalated and nobody was paged.
+    const { escalation, transport } = await services();
+    const send = jest.spyOn(transport, 'send');
+    const resolveTargets = jest
+      .spyOn(escalation, 'resolveTargets')
+      .mockRejectedValueOnce(new Error('transient failure after the advance committed'));
+
+    try {
+      const service = await serviceWithPolicy();
+      const incident = await openIncident(service.id, 'SEV1');
+
+      await eventually(() => escalationPage(incident.id), 'the page to be sent on retry', 20_000);
+
+      expect(resolveTargets).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenCalledTimes(1);
+      const row = await context.prisma.incident.findUniqueOrThrow({ where: { id: incident.id } });
+      expect(row.escalationLevel).toBe(1);
+      // One rung, recorded once, even though its job ran twice.
+      expect(
+        await context.prisma.incidentTimelineEvent.count({
+          where: { incidentId: incident.id, type: 'ESCALATED' },
+        }),
+      ).toBe(1);
+      expect(await context.prisma.failedJob.count()).toBe(0);
+    } finally {
+      resolveTargets.mockRestore();
+      send.mockRestore();
+    }
+  }, 30_000);
+
+  it('dead-letters an escalation that keeps failing, visible only to its own tenant', async () => {
+    const { escalation, queues } = await services();
+    const { jobId } = await import('../../src/jobs/job-id');
+    const service = await serviceWithPolicy();
+    // SEV3: the scheduled first rung waits five minutes, so only the job below runs now.
+    const incident = await openIncident(service.id, 'SEV3');
+    const other = await createTenant(context, 'queues-other');
+
+    const resolveTargets = jest
+      .spyOn(escalation, 'resolveTargets')
+      .mockRejectedValue(new Error('escalation target lookup keeps failing'));
+    try {
+      await queues
+        .queue('escalation')
+        .add(
+          'escalate-incident',
+          { incidentId: incident.id, organizationId: tenant.organizationId, level: 1, round: 0 },
+          { jobId: jobId('dlq', incident.id), attempts: 1 },
+        );
+      const failed = await eventually(
+        () => context.prisma.failedJob.findFirst({ where: { queue: 'escalation' } }),
+        'the escalation to be dead-lettered',
+      );
+
+      expect(failed.organizationId).toBe(tenant.organizationId);
+      expect(failed.failedReason).toBe('escalation target lookup keeps failing');
+
+      const own = await http(context).get('/v1/jobs/failed').set(auth()).expect(200);
+      expect(own.body.data.map((row: { id: string }) => row.id)).toContain(failed.id);
+
+      const asOther = { authorization: `Bearer ${other.owner.accessToken}` };
+      const foreign = await http(context).get('/v1/jobs/failed').set(asOther).expect(200);
+      expect(foreign.body.data).toEqual([]);
+      await http(context).get(`/v1/jobs/failed/${failed.id}`).set(asOther).expect(404);
+      await http(context).post(`/v1/jobs/failed/${failed.id}/retry`).set(asOther).expect(404);
+    } finally {
+      resolveTargets.mockRestore();
+    }
+  }, 30_000);
+
+  describe('notification duplicate suppression', () => {
+    const page = async (incidentId: string, jobIdOverride?: string) => {
+      const { queues } = await services();
+      const { notificationJob } = await import('../../src/jobs/notification-job');
+      const [queue, name, data, options] = notificationJob(
+        {
+          organizationId: tenant.organizationId,
+          userId: tenant.owner.userId,
+          incidentId,
+          reason: 'escalation',
+          level: 1,
+        },
+        [0, 1],
+      );
+      // notificationJob uses the dedupe key as the job id.
+      const id = jobIdOverride ?? data.dedupeKey;
+      await queues.enqueue(queue, name, data, { ...options, jobId: id });
+      return { id, dedupeKey: data.dedupeKey };
+    };
+
+    const finished = async (id: string) => {
+      const { queues } = await services();
+      return eventually(
+        async () => (await queues.queue('notifications').getJob(id))?.finishedOn,
+        `notification job ${id} to finish`,
+      );
+    };
+
+    it('sends once when several jobs for the same notification run at the same time', async () => {
+      const { transport } = await services();
+      const send = jest.spyOn(transport, 'send');
+      const service = await createService(context, tenant.owner);
+      const incident = await openIncident(service.id);
+
+      // Different job ids, so BullMQ cannot deduplicate them: only the durable claim can.
+      const jobs = await Promise.all([
+        page(incident.id, 'dup-a'),
+        page(incident.id, 'dup-b'),
+        page(incident.id, 'dup-c'),
+      ]);
+      for (const job of jobs) await finished(job.id).catch(() => undefined);
+      await eventually(
+        async () =>
+          (await context.prisma.notificationDelivery.count({ where: { status: 'SENT' } })) === 1,
+        'the notification to be marked sent',
+      );
+      // A job that saw the claim in flight retries; give it time to find it SENT.
+      await new Promise((resolve) => setTimeout(resolve, 3_000));
+
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(await context.prisma.notificationDelivery.count()).toBe(1);
+      send.mockRestore();
+    }, 30_000);
+
+    it('sends nothing again after BullMQ has forgotten the completed job', async () => {
+      const { transport, queues } = await services();
+      const send = jest.spyOn(transport, 'send');
+      const service = await createService(context, tenant.owner);
+      const incident = await openIncident(service.id);
+
+      const first = await page(incident.id);
+      await finished(first.id);
+      // Retention trimmed, Redis flushed, or a restore from an older snapshot: the job id
+      // no longer exists, so BullMQ accepts the same notification again.
+      await queues.queue('notifications').remove(first.id);
+      const again = await page(incident.id);
+      expect(again.id).toBe(first.id);
+      await finished(again.id);
+
+      expect(send).toHaveBeenCalledTimes(1);
+      send.mockRestore();
+    }, 30_000);
+
+    it('retries a failed send and delivers exactly once', async () => {
+      const { transport } = await services();
+      const send = jest
+        .spyOn(transport, 'send')
+        .mockRejectedValueOnce(new Error('provider unavailable'));
+      const service = await createService(context, tenant.owner);
+      const incident = await openIncident(service.id);
+
+      await page(incident.id);
+      const row = await eventually(
+        () => context.prisma.notificationDelivery.findFirst({ where: { status: 'SENT' } }),
+        'the retried notification to be sent',
+      );
+
+      // One failed call, one successful call, one record.
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(row.sentAt).not.toBeNull();
+      expect(await context.prisma.notificationDelivery.count()).toBe(1);
+      send.mockRestore();
+    }, 30_000);
+  });
+
+  it('runs a delayed escalation that was waiting in Redis when the worker restarted', async () => {
+    const { jobId } = await import('../../src/jobs/job-id');
+    const service = await serviceWithPolicy();
+    // SEV3: the application schedules the first rung five minutes out.
+    const incident = await openIncident(service.id, 'SEV3');
+    const { queues } = await services();
+    const scheduledId = jobId('escalate', incident.id, 0, 1);
+    expect(await queues.queue('escalation').getJob(scheduledId)).toBeDefined();
+
+    // The process goes away with the job still waiting.
+    await context.app.close();
+
+    // Time passes while nothing is running.
+    const { Queue } = await import('bullmq');
+    const redisUrl = new URL(process.env.REDIS_URL ?? '');
+    const escalations = new Queue('escalation', {
+      connection: {
+        host: redisUrl.hostname,
+        port: Number(redisUrl.port),
+        db: Number(redisUrl.pathname.slice(1)),
+      },
+    });
+    try {
+      const job = await escalations.getJob(scheduledId);
+      expect(job).toBeDefined();
+      await job?.promote();
+    } finally {
+      await escalations.close();
+    }
+
+    // A fresh process, same Redis, nothing flushed.
+    context = await createWorkerApp(
+      { WEBHOOK_MAX_ATTEMPTS: '2', WEBHOOK_TIMEOUT_MS: '3000' },
+      { flushRedis: false },
+    );
+
+    await eventually(() => escalationPage(incident.id), 'the restarted worker to page', 20_000);
+    const row = await context.prisma.incident.findUniqueOrThrow({ where: { id: incident.id } });
+    expect(row.escalationLevel).toBe(1);
+  }, 40_000);
 
   it('drains an in-flight job before closing Postgres and Redis on shutdown', async () => {
     respond = { status: 200, delayMs: 1_500 };

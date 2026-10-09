@@ -5,6 +5,7 @@ import { IncidentsModule } from '../../incidents/incidents.module';
 import { PostmortemsModule } from '../../postmortems/postmortems.module';
 import { WebhooksModule } from '../../webhooks/webhooks.module';
 import { OutboxService } from '../../common/events/outbox.service';
+import { NotificationTransport } from '../notification-transport';
 import { QueueService } from '../queue.service';
 import { EscalationWorker } from './escalation.worker';
 import { MaintenanceWorker } from './maintenance.worker';
@@ -23,6 +24,7 @@ import { WebhookDeliveryWorker } from './webhook-delivery.worker';
   imports: [EscalationModule, WebhooksModule, PostmortemsModule, AlertsModule, IncidentsModule],
   providers: [
     OutboxService,
+    NotificationTransport,
     EscalationWorker,
     WebhookDeliveryWorker,
     NotificationWorker,

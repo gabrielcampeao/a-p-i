@@ -14,7 +14,7 @@ import { DeadLetterService } from '../dead-letter.service';
 import { JobName, QueueName } from '../queue-names';
 import { QueueService } from '../queue.service';
 import { BaseWorker } from './worker-host';
-import { jobId } from '../job-id';
+import { notificationJob } from '../notification-job';
 import { deliveryJob } from '../../webhooks/webhook-dispatcher.service';
 
 /**
@@ -145,6 +145,24 @@ export class MaintenanceWorker extends BaseWorker {
     for (const incident of stale) {
       const minutes = Math.round((Date.now() - incident.triggeredAt.getTime()) / 60_000);
 
+      // Enqueued before the marker is written: the marker is what stops the sweep from
+      // flagging the incident again, so writing it first meant a failed enqueue left the
+      // assignee never notified. A repeated enqueue is harmless - the notification's dedupe
+      // key is claimed durably by the worker.
+      if (incident.assigneeId) {
+        await this.queues.enqueue(
+          ...notificationJob(
+            {
+              organizationId: incident.organizationId,
+              userId: incident.assigneeId,
+              incidentId: incident.id,
+              reason: 'stale_incident',
+            },
+            [],
+          ),
+        );
+      }
+
       await this.prisma.incidentTimelineEvent.create({
         data: {
           incidentId: incident.id,
@@ -155,20 +173,6 @@ export class MaintenanceWorker extends BaseWorker {
           metadata: { minutesUnacknowledged: minutes },
         },
       });
-
-      if (incident.assigneeId) {
-        await this.queues.enqueue(
-          QueueName.Notifications,
-          JobName.DeliverNotification,
-          {
-            organizationId: incident.organizationId,
-            userId: incident.assigneeId,
-            incidentId: incident.id,
-            reason: 'stale_incident',
-          },
-          { jobId: jobId('stale', incident.id) },
-        );
-      }
     }
 
     if (stale.length > 0) this.logger.log(`Flagged ${stale.length} stale incidents`);
@@ -182,18 +186,16 @@ export class MaintenanceWorker extends BaseWorker {
       if (!incident.assigneeId) continue;
 
       await this.queues.enqueue(
-        QueueName.Notifications,
-        JobName.DeliverNotification,
-        {
-          organizationId: incident.organizationId,
-          userId: incident.assigneeId,
-          incidentId: incident.id,
-          reason: 'postmortem_reminder',
-        },
-        {
+        ...notificationJob(
+          {
+            organizationId: incident.organizationId,
+            userId: incident.assigneeId,
+            incidentId: incident.id,
+            reason: 'postmortem_reminder',
+          },
           // One reminder per incident per day, rather than one every fifteen minutes.
-          jobId: jobId('postmortem', incident.id, new Date().toISOString().slice(0, 10)),
-        },
+          [new Date().toISOString().slice(0, 10)],
+        ),
       );
     }
 
@@ -221,6 +223,12 @@ export class MaintenanceWorker extends BaseWorker {
       where: { expiresAt: { lt: now } },
     });
 
+    // Duplicate suppression is durable for 30 days. No notification in this system is
+    // re-derived from an event that old, and without a bound the table only grows.
+    const notifications = await this.prisma.notificationDelivery.deleteMany({
+      where: { claimedAt: { lt: new Date(now.getTime() - 30 * 24 * 3_600_000) } },
+    });
+
     const alerts = await this.alerts.markResolvedForClosedIncidents(
       new Date(now.getTime() - 7 * 24 * 3_600_000),
     );
@@ -244,7 +252,7 @@ export class MaintenanceWorker extends BaseWorker {
 
     this.logger.log(
       `Purge complete: ${idempotency.count} idempotency keys, ${sessions} sessions, ` +
-        `${resets.count} reset tokens, ${invitations.count} invitations, ${alerts} alerts closed, ` +
+        `${resets.count} reset tokens, ${invitations.count} invitations, ${notifications.count} notification records, ${alerts} alerts closed, ` +
         `${orphaned.length} deliveries requeued`,
     );
   }

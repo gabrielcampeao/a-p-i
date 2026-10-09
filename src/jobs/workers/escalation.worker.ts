@@ -8,10 +8,10 @@ import { OutboxService } from '../../common/events/outbox.service';
 import { DomainEvent } from '../../common/events/domain-events';
 import { EscalationService, type EscalateJobData } from '../../escalation/escalation.service';
 import { DeadLetterService } from '../dead-letter.service';
-import { JobName, QueueName } from '../queue-names';
+import { QueueName } from '../queue-names';
 import { QueueService } from '../queue.service';
 import { BaseWorker } from './worker-host';
-import { jobId } from '../job-id';
+import { notificationJob } from '../notification-job';
 
 /**
  * Walks the escalation ladder for unacknowledged incidents.
@@ -150,16 +150,16 @@ export class EscalationWorker extends BaseWorker {
     // next rung of the ladder.
     for (const userId of targets) {
       await this.queues.enqueue(
-        QueueName.Notifications,
-        JobName.DeliverNotification,
-        {
-          organizationId: incident.organizationId,
-          userId,
-          incidentId: incident.id,
-          reason: 'escalation',
-          level: data.level,
-        },
-        { jobId: jobId('notify', incident.id, data.round, data.level, userId) },
+        ...notificationJob(
+          {
+            organizationId: incident.organizationId,
+            userId,
+            incidentId: incident.id,
+            reason: 'escalation',
+            level: data.level,
+          },
+          [data.round, data.level],
+        ),
       );
     }
 
