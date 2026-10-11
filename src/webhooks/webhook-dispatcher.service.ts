@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { DeliveryStatus, type Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../database/prisma.service';
@@ -57,6 +57,8 @@ export function deliveryJob(
  */
 @Injectable()
 export class WebhookDispatcher {
+  private readonly logger = new Logger(WebhookDispatcher.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly webhooks: WebhooksService,
@@ -131,24 +133,46 @@ export class WebhookDispatcher {
       return;
     }
 
+    // Claim the delivery before sending. The status read above is only a fast path: two
+    // runs of the same delivery - a stalled job BullMQ re-ran, or a dead letter replayed
+    // while the original was still going - both passed it and both sent. The conditional
+    // update lets exactly one proceed. A DELIVERING row older than the lease belongs to a
+    // worker that died mid-send and may be taken over.
     const attempt = delivery.attempt + 1;
-    await this.prisma.webhookDelivery.update({
-      where: { id: deliveryId },
+    const leaseMs = Math.max(this.config.webhookTimeoutMs * 3, 60_000);
+    const claimed = await this.prisma.webhookDelivery.updateMany({
+      where: {
+        id: deliveryId,
+        OR: [
+          { status: { in: [DeliveryStatus.PENDING, DeliveryStatus.FAILED] } },
+          {
+            status: DeliveryStatus.DELIVERING,
+            updatedAt: { lt: new Date(Date.now() - leaseMs) },
+          },
+        ],
+      },
       data: { status: DeliveryStatus.DELIVERING, attempt },
     });
+    if (claimed.count === 0) {
+      this.logger.debug(`Delivery ${deliveryId} is already being delivered or has been`);
+      return;
+    }
 
     const body = JSON.stringify(delivery.payload);
     const timestamp = Math.floor(Date.now() / 1000);
-    const secret = await this.webhooks.revealSecret(delivery.webhook.id);
-
-    const signature = signPayload({
-      timestamp,
-      eventId: delivery.eventId,
-      body,
-      secret,
-    });
 
     try {
+      // Inside the try: once the row is claimed, every failure - including a secret that
+      // cannot be decrypted - has to go through the attempt bookkeeping below, or the row
+      // stays DELIVERING and each retry finds it claimed and quietly gives up.
+      const secret = await this.webhooks.revealSecret(delivery.webhook.id);
+      const signature = signPayload({
+        timestamp,
+        eventId: delivery.eventId,
+        body,
+        secret,
+      });
+
       const response = await this.http.send({
         url: delivery.webhook.url,
         method: 'POST',

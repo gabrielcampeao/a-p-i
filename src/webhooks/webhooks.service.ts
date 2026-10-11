@@ -3,7 +3,11 @@ import { type Prisma, type Webhook, WebhookStatus } from '@prisma/client';
 import { PrismaService } from '../database/prisma.service';
 import { AppConfigService } from '../config/app-config.service';
 import { BadRequestError, ErrorCode, NotFoundError } from '../common/errors/app-error';
-import { decryptSecret, encryptSecret, generateToken } from '../common/crypto/crypto.util';
+import {
+  decryptSecretWithRotation,
+  encryptSecret,
+  generateToken,
+} from '../common/crypto/crypto.util';
 import { cursorFilter, decodeCursor, toPage, type Page } from '../common/pagination/cursor';
 import { assertSafeUrl, UnsafeUrlError } from '../common/http/url-safety';
 import { isDomainEvent } from '../common/events/domain-events';
@@ -150,17 +154,88 @@ export class WebhooksService {
     if (result.count === 0) throw new NotFoundError('Webhook');
   }
 
-  /** Internal: used by the dispatcher, never reachable from a controller. */
+  /**
+   * Internal: used by the dispatcher, never reachable from a controller.
+   *
+   * Key rotation: endpoint secrets are encrypted under a key derived from
+   * WEBHOOK_SIGNING_SECRET. Changing that variable used to make every stored secret
+   * undecryptable, and with it every webhook. Retired keys listed in
+   * WEBHOOK_SIGNING_SECRET_PREVIOUS are still accepted here, and a secret read with one is
+   * re-encrypted under the current key on the spot, so rotation completes as endpoints are
+   * used (and the maintenance sweep covers the ones that are not).
+   */
   async revealSecret(webhookId: string): Promise<string> {
     const webhook = await this.prisma.webhook.findUniqueOrThrow({
       where: { id: webhookId },
       select: { secretCipher: true },
     });
-    return decryptSecret(
+    const { plaintext, keyIndex } = decryptSecretWithRotation(
       webhook.secretCipher,
-      this.config.webhookSigningSecret,
+      this.config.webhookSecretKeys,
       WEBHOOK_SECRET_PURPOSE,
     );
+    if (keyIndex > 0) await this.reencrypt(webhookId, webhook.secretCipher, plaintext);
+    return plaintext;
+  }
+
+  /**
+   * Re-encrypts every endpoint secret still under a retired key. Returns how many were
+   * migrated and how many could not be decrypted with any configured key - the latter
+   * need their secret rotated by the customer, and are logged.
+   */
+  async reencryptSecrets(batchSize = 500): Promise<{ migrated: number; unreadable: number }> {
+    const keys = this.config.webhookSecretKeys;
+    if (keys.length === 1) return { migrated: 0, unreadable: 0 };
+
+    let migrated = 0;
+    let unreadable = 0;
+    let cursor: string | undefined;
+    for (;;) {
+      const rows = await this.prisma.webhook.findMany({
+        select: { id: true, secretCipher: true },
+        orderBy: { id: 'asc' },
+        take: batchSize,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      });
+      if (rows.length === 0) break;
+
+      for (const row of rows) {
+        try {
+          const { plaintext, keyIndex } = decryptSecretWithRotation(
+            row.secretCipher,
+            keys,
+            WEBHOOK_SECRET_PURPOSE,
+          );
+          if (keyIndex > 0 && (await this.reencrypt(row.id, row.secretCipher, plaintext))) {
+            migrated += 1;
+          }
+        } catch {
+          unreadable += 1;
+          this.logger.error(`Webhook ${row.id} secret does not decrypt with any configured key`);
+        }
+      }
+      cursor = rows[rows.length - 1]?.id;
+    }
+    return { migrated, unreadable };
+  }
+
+  /** Conditional on the ciphertext being unchanged, so a concurrent secret rotation wins. */
+  private async reencrypt(
+    webhookId: string,
+    previous: string,
+    plaintext: string,
+  ): Promise<boolean> {
+    const result = await this.prisma.webhook.updateMany({
+      where: { id: webhookId, secretCipher: previous },
+      data: {
+        secretCipher: encryptSecret(
+          plaintext,
+          this.config.webhookSigningSecret,
+          WEBHOOK_SECRET_PURPOSE,
+        ),
+      },
+    });
+    return result.count === 1;
   }
 
   /** Endpoints subscribed to an event type, for the outbox relay to fan out to. */

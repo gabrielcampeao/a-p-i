@@ -26,6 +26,40 @@ describe('environment validation', () => {
     expect(env.ALLOW_PRIVATE_WEBHOOK_TARGETS).toBe(false);
   });
 
+  describe('WEBHOOK_SIGNING_SECRET_PREVIOUS', () => {
+    const retired = 'a-retired-webhook-secret-long-enough-000004';
+
+    it('defaults to no retired keys', () => {
+      expect(validateEnv(valid).WEBHOOK_SIGNING_SECRET_PREVIOUS).toEqual([]);
+    });
+
+    it('parses a comma-separated list, ignoring blanks and whitespace', () => {
+      const env = validateEnv({
+        ...valid,
+        WEBHOOK_SIGNING_SECRET_PREVIOUS: ` ${retired} ,, a-second-retired-secret-long-enough-000005 `,
+      });
+      expect(env.WEBHOOK_SIGNING_SECRET_PREVIOUS).toEqual([
+        retired,
+        'a-second-retired-secret-long-enough-000005',
+      ]);
+    });
+
+    it('refuses a short retired key', () => {
+      expect(() => validateEnv({ ...valid, WEBHOOK_SIGNING_SECRET_PREVIOUS: 'short' })).toThrow(
+        /at least 32 characters/,
+      );
+    });
+
+    it('refuses the current key listed as retired', () => {
+      expect(() =>
+        validateEnv({
+          ...valid,
+          WEBHOOK_SIGNING_SECRET_PREVIOUS: valid.WEBHOOK_SIGNING_SECRET,
+        }),
+      ).toThrow(/must not contain the current/);
+    });
+  });
+
   it('coerces numeric and boolean strings to real types', () => {
     const env = validateEnv({
       ...valid,

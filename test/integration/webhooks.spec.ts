@@ -199,6 +199,48 @@ describe('Webhook delivery (integration)', () => {
     expect(row.deliveredAt).not.toBeNull();
   });
 
+  it('sends once when the same delivery is attempted twice at the same time', async () => {
+    // A stalled job re-run by BullMQ, or a dead letter replayed while the original attempt
+    // is still running. Both used to pass the status check and both POSTed.
+    respondWith = { status: 200, delayMs: 300 };
+    await registerWebhook();
+    const service = await createService(context, tenant.owner);
+    await createIncident(context, tenant.owner, service.id);
+
+    const [deliveryId] = await relayOutbox();
+    const dispatcher = context.app.get(WebhookDispatcher);
+    await Promise.all([
+      dispatcher.deliver(deliveryId as string),
+      dispatcher.deliver(deliveryId as string),
+    ]);
+
+    expect(captured).toHaveLength(1);
+    const row = await context.prisma.webhookDelivery.findUniqueOrThrow({
+      where: { id: deliveryId as string },
+    });
+    expect(row.status).toBe('DELIVERED');
+    expect(row.attempt).toBe(1);
+  });
+
+  it('lets a later attempt take over a delivery abandoned mid-send', async () => {
+    // A worker died after claiming: the row is DELIVERING with an old timestamp.
+    await registerWebhook();
+    const service = await createService(context, tenant.owner);
+    await createIncident(context, tenant.owner, service.id);
+    const [deliveryId] = await relayOutbox();
+    await context.prisma.$executeRaw`
+      UPDATE webhook_deliveries SET status = 'DELIVERING', updated_at = now() - interval '10 minutes'
+       WHERE id = ${deliveryId as string}::uuid`;
+
+    await context.app.get(WebhookDispatcher).deliver(deliveryId as string);
+
+    expect(captured).toHaveLength(1);
+    const row = await context.prisma.webhookDelivery.findUniqueOrThrow({
+      where: { id: deliveryId as string },
+    });
+    expect(row.status).toBe('DELIVERED');
+  });
+
   it('throws on a 500 so the queue retries, and leaves the delivery pending', async () => {
     respondWith = { status: 500 };
     await registerWebhook();

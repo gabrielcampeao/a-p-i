@@ -89,6 +89,29 @@ export function decryptSecret(serialized: string, masterSecret: string, purpose:
 }
 
 /**
+ * Decrypts with the first key that authenticates the value.
+ *
+ * `keys[0]` is the current key; the rest are retired keys still accepted for reading. The
+ * GCM tag makes a wrong key fail rather than yield garbage, so trying keys in order is
+ * safe. `keyIndex` tells the caller whether the value should be re-encrypted under the
+ * current key.
+ */
+export function decryptSecretWithRotation(
+  serialized: string,
+  keys: readonly string[],
+  purpose: string,
+): { plaintext: string; keyIndex: number } {
+  for (const [keyIndex, key] of keys.entries()) {
+    try {
+      return { plaintext: decryptSecret(serialized, key, purpose), keyIndex };
+    } catch {
+      // Try the next key.
+    }
+  }
+  throw new Error('Encrypted value does not decrypt with the current or any previous key');
+}
+
+/**
  * Stable JSON serialisation: object keys are emitted in sorted order at every depth, so
  * two semantically identical request bodies hash to the same value regardless of the
  * order the client happened to write them in. Used by idempotency.

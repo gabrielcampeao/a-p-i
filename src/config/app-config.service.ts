@@ -75,6 +75,10 @@ export class AppConfigService {
   get webhookSigningSecret(): string {
     return this.get('WEBHOOK_SIGNING_SECRET');
   }
+  /** Current key first, then retired keys still accepted for decryption. */
+  get webhookSecretKeys(): string[] {
+    return [this.get('WEBHOOK_SIGNING_SECRET'), ...this.get('WEBHOOK_SIGNING_SECRET_PREVIOUS')];
+  }
 
   get accessTokenTtl(): string {
     return this.get('ACCESS_TOKEN_TTL');

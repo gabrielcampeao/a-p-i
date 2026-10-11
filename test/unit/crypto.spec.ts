@@ -1,6 +1,7 @@
 import {
   canonicalJson,
   decryptSecret,
+  decryptSecretWithRotation,
   encryptSecret,
   generateToken,
   safeEqual,
@@ -93,6 +94,42 @@ describe('crypto utilities', () => {
       // them.
       const cipher = encryptSecret('whsec_abc123', master, purpose);
       expect(() => decryptSecret(cipher, master, 'some-other-purpose')).toThrow();
+    });
+
+    describe('key rotation', () => {
+      const previous = 'a-retired-master-secret-long-enough-0000002';
+
+      it('reports the current key as index 0', () => {
+        const cipher = encryptSecret('whsec_new', master, purpose);
+        expect(decryptSecretWithRotation(cipher, [master, previous], purpose)).toEqual({
+          plaintext: 'whsec_new',
+          keyIndex: 0,
+        });
+      });
+
+      it('falls back to a retired key and says so, so the caller can re-encrypt', () => {
+        const cipher = encryptSecret('whsec_old', previous, purpose);
+        expect(decryptSecretWithRotation(cipher, [master, previous], purpose)).toEqual({
+          plaintext: 'whsec_old',
+          keyIndex: 1,
+        });
+      });
+
+      it('fails when no configured key authenticates the value', () => {
+        const cipher = encryptSecret(
+          'whsec_lost',
+          'an-unlisted-master-secret-long-enough-03',
+          purpose,
+        );
+        expect(() => decryptSecretWithRotation(cipher, [master, previous], purpose)).toThrow(
+          /does not decrypt/,
+        );
+      });
+
+      it('does not accept a retired key for a different purpose', () => {
+        const cipher = encryptSecret('whsec_old', previous, 'another-purpose');
+        expect(() => decryptSecretWithRotation(cipher, [master, previous], purpose)).toThrow();
+      });
     });
 
     it('rejects tampered ciphertext rather than returning garbage', () => {

@@ -55,6 +55,24 @@ export const envSchema = z
     JWT_SECRET: secret('JWT_SECRET'),
     JWT_REFRESH_SECRET: secret('JWT_REFRESH_SECRET'),
     WEBHOOK_SIGNING_SECRET: secret('WEBHOOK_SIGNING_SECRET'),
+    // Retired WEBHOOK_SIGNING_SECRET values, comma-separated, accepted for decrypting
+    // endpoint secrets while they are re-encrypted under the current key.
+    WEBHOOK_SIGNING_SECRET_PREVIOUS: z
+      .string()
+      .default('')
+      .transform((raw) =>
+        raw
+          .split(',')
+          .map((value) => value.trim())
+          .filter((value) => value.length > 0),
+      )
+      .pipe(
+        z.array(
+          z
+            .string()
+            .min(32, 'each WEBHOOK_SIGNING_SECRET_PREVIOUS key must be at least 32 characters'),
+        ),
+      ),
 
     ACCESS_TOKEN_TTL: duration('ACCESS_TOKEN_TTL').default('15m'),
     REFRESH_TOKEN_TTL: duration('REFRESH_TOKEN_TTL').default('30d'),
@@ -106,6 +124,12 @@ export const envSchema = z
     if (reused.length > 0) {
       reject('METRICS_TOKEN', 'METRICS_TOKEN and DOCS_TOKEN must not reuse a signing secret');
     }
+    if (env.WEBHOOK_SIGNING_SECRET_PREVIOUS.includes(env.WEBHOOK_SIGNING_SECRET)) {
+      reject(
+        'WEBHOOK_SIGNING_SECRET_PREVIOUS',
+        'WEBHOOK_SIGNING_SECRET_PREVIOUS must not contain the current WEBHOOK_SIGNING_SECRET',
+      );
+    }
     if (env.METRICS_TOKEN && env.METRICS_TOKEN === env.DOCS_TOKEN) {
       reject('DOCS_TOKEN', 'DOCS_TOKEN must differ from METRICS_TOKEN');
     }
@@ -120,6 +144,9 @@ export const envSchema = z
       ['WEBHOOK_SIGNING_SECRET', env.WEBHOOK_SIGNING_SECRET],
       ['METRICS_TOKEN', env.METRICS_TOKEN],
       ['DOCS_TOKEN', env.DOCS_TOKEN],
+      ...env.WEBHOOK_SIGNING_SECRET_PREVIOUS.map(
+        (value) => ['WEBHOOK_SIGNING_SECRET_PREVIOUS', value] as const,
+      ),
     ];
     for (const [name, value] of placeholders) {
       if (value && /dev-only|change-?me|placeholder|example/i.test(value)) {

@@ -10,6 +10,7 @@ import { IncidentsService } from '../../incidents/incidents.service';
 import { PostmortemsService } from '../../postmortems/postmortems.service';
 import { SessionService } from '../../auth/session.service';
 import { EscalationService } from '../../escalation/escalation.service';
+import { WebhooksService } from '../../webhooks/webhooks.service';
 import { DeadLetterService } from '../dead-letter.service';
 import { JobName, QueueName } from '../queue-names';
 import { QueueService } from '../queue.service';
@@ -37,6 +38,7 @@ export class MaintenanceWorker extends BaseWorker {
     private readonly queues: QueueService,
     private readonly config: AppConfigService,
     private readonly escalation: EscalationService,
+    private readonly webhooks: WebhooksService,
   ) {
     super(QueueName.Maintenance, redis, metrics, deadLetters, 2);
   }
@@ -219,6 +221,10 @@ export class MaintenanceWorker extends BaseWorker {
       where: { expiresAt: { lt: new Date(now.getTime() - 24 * 3_600_000) } },
     });
 
+    // Completes a WEBHOOK_SIGNING_SECRET rotation for endpoints that have not delivered
+    // anything since; a no-op when no previous key is configured.
+    const secrets = await this.webhooks.reencryptSecrets();
+
     const invitations = await this.prisma.invitation.deleteMany({
       where: { expiresAt: { lt: now } },
     });
@@ -252,7 +258,7 @@ export class MaintenanceWorker extends BaseWorker {
 
     this.logger.log(
       `Purge complete: ${idempotency.count} idempotency keys, ${sessions} sessions, ` +
-        `${resets.count} reset tokens, ${invitations.count} invitations, ${notifications.count} notification records, ${alerts} alerts closed, ` +
+        `${resets.count} reset tokens, ${invitations.count} invitations, ${secrets.migrated} webhook secrets re-encrypted (${secrets.unreadable} unreadable), ${notifications.count} notification records, ${alerts} alerts closed, ` +
         `${orphaned.length} deliveries requeued`,
     );
   }
