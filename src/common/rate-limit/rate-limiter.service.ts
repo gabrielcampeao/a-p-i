@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { RedisService } from '../redis/redis.service';
+import { MetricsService } from '../../metrics/metrics.service';
 
 export interface RateLimitDecision {
   allowed: boolean;
@@ -45,12 +46,19 @@ redis.call('PEXPIRE', key, window)
 return {0, 0, retry_in}
 `;
 
+const FAIL_OPEN_LOG_INTERVAL_MS = 10_000;
+
 @Injectable()
 export class RateLimiterService {
   private readonly logger = new Logger(RateLimiterService.name);
   private scriptSha?: string;
+  private lastFailOpenLogAt = 0;
+  private suppressedFailOpenLogs = 0;
 
-  constructor(private readonly redis: RedisService) {}
+  constructor(
+    private readonly redis: RedisService,
+    private readonly metrics: MetricsService,
+  ) {}
 
   async consume(key: string, limit: number, windowSeconds: number): Promise<RateLimitDecision> {
     const now = Date.now();
@@ -79,9 +87,8 @@ export class RateLimiterService {
       // is being drained. Failing closed here would convert a cache outage into a total
       // authentication outage, which is the larger incident. The counter and the log line
       // exist so this never passes unnoticed - see docs/SECURITY.md for the trade-off.
-      this.logger.error(
-        `Rate limiter unavailable, allowing request for "${key}": ${(error as Error).message}`,
-      );
+      this.metrics.rateLimiterFailOpen.inc();
+      this.logFailOpen(error as Error);
       return {
         allowed: true,
         limit,
@@ -90,6 +97,27 @@ export class RateLimiterService {
         resetAt: new Date(now + windowMs),
       };
     }
+  }
+
+  /**
+   * One line per interval rather than one per request. During an outage every request
+   * lands here, and an error log per request buries everything else an operator needs to
+   * see; the counter carries the exact volume. No key is logged - it identifies a caller.
+   */
+  private logFailOpen(error: Error): void {
+    const now = Date.now();
+    if (now - this.lastFailOpenLogAt < FAIL_OPEN_LOG_INTERVAL_MS) {
+      this.suppressedFailOpenLogs += 1;
+      return;
+    }
+    this.logger.error(
+      `Rate limiter unavailable, allowing requests (fail open): ${error.message}` +
+        (this.suppressedFailOpenLogs > 0
+          ? ` (${this.suppressedFailOpenLogs} more since the last report)`
+          : ''),
+    );
+    this.lastFailOpenLogAt = now;
+    this.suppressedFailOpenLogs = 0;
   }
 
   private async run(

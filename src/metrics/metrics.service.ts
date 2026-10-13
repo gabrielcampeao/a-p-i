@@ -128,7 +128,7 @@ export class MetricsService {
 
   readonly databaseDuration = new Histogram({
     name: 'sentinelops_database_query_duration_seconds',
-    help: 'Time spent in the database health probe and instrumented queries.',
+    help: 'Latency of the readiness probes (operation: database_ping, redis_ping).',
     labelNames: ['operation'] as const,
     buckets: [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1],
     registers: [this.registry],
@@ -138,6 +138,12 @@ export class MetricsService {
     name: 'sentinelops_dependency_up',
     help: 'Last observed health of an external dependency (1 healthy, 0 unhealthy).',
     labelNames: ['dependency'] as const,
+    registers: [this.registry],
+  });
+
+  readonly rateLimiterFailOpen = new Counter({
+    name: 'sentinelops_rate_limiter_fail_open_total',
+    help: 'Requests allowed without a rate-limit check because Redis was unavailable.',
     registers: [this.registry],
   });
 
