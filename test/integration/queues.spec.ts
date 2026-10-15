@@ -238,6 +238,59 @@ describe('Queues and workers against real Redis (integration)', () => {
     }
   }, 30_000);
 
+  it('recovers from a relay that crashed after fanning out but before marking the event published', async () => {
+    const webhook = await registerWebhook();
+    const service = await createService(context, tenant.owner);
+    const { WebhookDispatcher } = await import('../../src/webhooks/webhook-dispatcher.service');
+    const dispatcher = context.app.get(WebhookDispatcher);
+
+    // Hold the real relay's fan-out back until the crash has been staged below.
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const original = dispatcher.fanOut.bind(dispatcher);
+    const fanOut = jest.spyOn(dispatcher, 'fanOut').mockImplementation(async (event) => {
+      await gate;
+      return original(event);
+    });
+
+    try {
+      await openIncident(service.id);
+      const event = await context.prisma.outboxEvent.findFirstOrThrow({
+        where: { organizationId: tenant.organizationId },
+      });
+
+      // The crashed relay's work: delivery rows exist, the event is still unpublished.
+      await original({
+        id: event.id,
+        organizationId: event.organizationId,
+        eventType: 'incident.created',
+        payload: (event.payload ?? {}) as Record<string, unknown>,
+        occurredAt: event.occurredAt,
+      });
+      expect(await context.prisma.webhookDelivery.count()).toBe(1);
+      release();
+
+      await eventually(() => Promise.resolve(captured[0]), 'the delivery after recovery');
+      await eventually(
+        () =>
+          context.prisma.outboxEvent.findFirst({
+            where: { id: event.id, publishedAt: { not: null } },
+          }),
+        'the event to be marked published',
+      );
+      // Time for a duplicate to show up if there were going to be one.
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+
+      expect(captured).toHaveLength(1);
+      expect(await context.prisma.webhookDelivery.count({ where: { webhookId: webhook.id } })).toBe(
+        1,
+      );
+    } finally {
+      release();
+      fanOut.mockRestore();
+    }
+  }, 30_000);
+
   it('relays each event exactly once when several relays run at the same moment', async () => {
     await registerWebhook();
     const service = await createService(context, tenant.owner);

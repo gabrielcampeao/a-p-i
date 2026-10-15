@@ -39,6 +39,38 @@ describe('Incident lifecycle (integration)', () => {
   const patch = (id: string, body: Record<string, unknown>) =>
     http(context).patch(`/v1/incidents/${id}`).set(auth()).send(body);
 
+  describe('transactional outbox', () => {
+    it('commits the incident and its event together, or neither', async () => {
+      const { OutboxService } = await import('../../src/common/events/outbox.service');
+      const record = jest
+        .spyOn(context.app.get(OutboxService), 'record')
+        .mockRejectedValueOnce(new Error('outbox write failed'));
+
+      try {
+        await http(context)
+          .post('/v1/incidents')
+          .set(auth())
+          .send({ title: 'Must not half-exist', severity: 'SEV2', serviceId })
+          .expect(500);
+      } finally {
+        record.mockRestore();
+      }
+
+      // No incident without its event: the webhook subscribers would never hear of it.
+      const where = { organizationId: tenant.organizationId };
+      expect(await context.prisma.incident.count({ where })).toBe(0);
+      expect(await context.prisma.outboxEvent.count({ where })).toBe(0);
+      expect(
+        await context.prisma.auditLog.count({ where: { ...where, action: 'incident.created' } }),
+      ).toBe(0);
+
+      // The per-tenant number was rolled back with it, so the sequence has no gap.
+      const created = await createIncident(context, tenant.owner, serviceId);
+      expect(created.number).toBe(1);
+      expect(await context.prisma.outboxEvent.count({ where })).toBe(1);
+    });
+  });
+
   describe('numbering', () => {
     it('numbers incidents sequentially per tenant, starting at 1', async () => {
       const first = await createIncident(context, tenant.owner, serviceId);
