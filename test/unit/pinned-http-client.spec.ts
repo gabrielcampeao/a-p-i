@@ -18,6 +18,13 @@ describe('PinnedHttpClient', () => {
   beforeAll(async () => {
     server = createServer((req: IncomingMessage, res) => {
       if (req.url === '/silent') return; // never answers
+      if (req.url === '/redirect') {
+        // An attacker-controlled endpoint bouncing the request to an internal address.
+        res.writeHead(302, { location: `http://127.0.0.1:${port}/internal` });
+        res.end();
+        return;
+      }
+      if (req.url === '/internal') received.push({ host: 'internal', body: 'followed' });
       if (req.url === '/trickle') {
         // Status line at once, then one byte every 100ms, forever. Never idle long
         // enough to trip a socket idle timeout.
@@ -98,6 +105,51 @@ describe('PinnedHttpClient', () => {
     });
     expect(response.status).toBe(200);
     expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it('never follows a redirect', async () => {
+    const response = await client(true).send({ url: `http://127.0.0.1:${port}/redirect` });
+
+    expect(response.status).toBe(302);
+    expect(received).toHaveLength(0);
+  });
+
+  it('delivers over IPv6', async () => {
+    const response = await client(true).send({ url: `http://[::1]:${port}/hook`, body: 'v6' });
+    expect(response.status).toBe(202);
+  });
+
+  it('connects to the address it validated, without a second DNS lookup', async () => {
+    // DNS rebinding: the attacker's name answers one address for the check and another
+    // for the connection. Only one lookup may happen, and the socket must use its answer.
+    const { promises: dns } = await import('node:dns');
+    const lookup = jest
+      .spyOn(dns, 'lookup')
+      .mockResolvedValueOnce([{ address: '127.0.0.1', family: 4 }] as never)
+      .mockResolvedValue([{ address: '10.9.9.9', family: 4 }] as never);
+
+    try {
+      const response = await client(true).send({ url: `http://rebind.example:${port}/hook` });
+      expect(response.status).toBe(202);
+      expect(lookup).toHaveBeenCalledTimes(1);
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it('refuses a hostname whose DNS answer is internal when private targets are not allowed', async () => {
+    const { promises: dns } = await import('node:dns');
+    const lookup = jest
+      .spyOn(dns, 'lookup')
+      .mockResolvedValue([{ address: '169.254.169.254', family: 4 }] as never);
+    try {
+      await expect(
+        client(false).send({ url: `http://metadata-alias.example:${port}/latest` }),
+      ).rejects.toThrow(/blocked address/);
+      expect(received).toHaveLength(0);
+    } finally {
+      lookup.mockRestore();
+    }
   });
 
   describe('pinnedLookup', () => {

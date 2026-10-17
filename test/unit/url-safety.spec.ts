@@ -244,6 +244,19 @@ describe('URL safety', () => {
       'http://169.254.43518/',
       'http://%31%32%37.0.0.1/',
       'http://127.0.0.1.:8080/',
+      // Found in the second adversarial pass - all already blocked, pinned here:
+      // IDNA maps ideographic full stops, circled and fullwidth digits to ASCII.
+      'http://127\u30020\u30020\u30021/',
+      'http://\u2460\u2461\u2466.0.0.1/',
+      'http://\uff10x7f.1/',
+      // SIIT "IPv4-translated" form, which is not IPv4-mapped and must still be refused.
+      'http://[::ffff:0:127.0.0.1]/',
+      // Parser confusion: backslash is a path separator for special schemes.
+      'http://127.0.0.1\\@evil.example/',
+      'http:\\\\127.0.0.1\\',
+      'http:///127.0.0.1/',
+      'http://localhost%2e/',
+      'http://metadata.google.internal./',
     ])('rejects the encoded or alternate address form %s without resolving', async (candidate) => {
       const resolve = jest.fn().mockResolvedValue(['93.184.216.34']);
       await expect(assertSafeUrl(candidate, { resolve })).rejects.toThrow(UnsafeUrlError);
