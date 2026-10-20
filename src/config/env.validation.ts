@@ -40,6 +40,46 @@ const operatorToken = (label: string) =>
     // An empty string in a .env file means "not configured", not "the empty token".
     .or(z.literal('').transform(() => undefined));
 
+const MIN_DISTINCT_SECRET_CHARACTERS = 10;
+
+/**
+ * Credentials that are known to be defaults: the ones this repository documents for local
+ * development, and the ones every database image and tutorial uses. A production database
+ * reachable with them is one guess away from compromise.
+ */
+const KNOWN_DATABASE_PASSWORDS = new Set([
+  'sentinelops',
+  'postgres',
+  'password',
+  'changeme',
+  'admin',
+  'secret',
+  'root',
+]);
+
+function weakDatabaseCredentials(databaseUrl: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(databaseUrl);
+  } catch {
+    return null; // the URL rule above already reports it
+  }
+  // A socket or IAM/cert-authenticated connection legitimately carries no password.
+  if (!url.hostname || url.searchParams.has('sslcert')) return null;
+
+  const password = decodeURIComponent(url.password);
+  if (!password) {
+    return 'DATABASE_URL has no password; production must not connect without credentials';
+  }
+  if (
+    KNOWN_DATABASE_PASSWORDS.has(password.toLowerCase()) ||
+    password === decodeURIComponent(url.username)
+  ) {
+    return 'DATABASE_URL uses a well-known default password; set a generated one';
+  }
+  return null;
+}
+
 export const envSchema = z
   .object({
     NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -151,8 +191,15 @@ export const envSchema = z
     for (const [name, value] of placeholders) {
       if (value && /dev-only|change-?me|placeholder|example/i.test(value)) {
         reject(name, `${name} still contains a development placeholder`);
+      } else if (value && new Set(value).size < MIN_DISTINCT_SECRET_CHARACTERS) {
+        // Length alone accepted forty copies of one character. This is not an entropy
+        // estimate, just a floor that catches obviously hand-typed values.
+        reject(name, `${name} looks low-entropy; generate it with: openssl rand -base64 48`);
       }
     }
+
+    const databaseCredentialProblem = weakDatabaseCredentials(env.DATABASE_URL);
+    if (databaseCredentialProblem) reject('DATABASE_URL', databaseCredentialProblem);
 
     // Fail closed on the operator surfaces. Leaving these optional in production is how
     // /metrics and /docs end up publicly readable on a deployment that set only the
@@ -172,7 +219,10 @@ export const envSchema = z
       );
     }
 
-    if (env.CORS_ORIGINS.trim() === '*') {
+    const origins = env.CORS_ORIGINS.split(',').map((origin) => origin.trim());
+    if (origins.includes('*')) {
+      // A '*' inside a list is not a wildcard to the CORS middleware - it matches nothing -
+      // but it records an intent to allow everything, which production must not carry.
       reject('CORS_ORIGINS', 'CORS_ORIGINS must list explicit origins in production');
     }
     if (env.LOG_PRETTY) {

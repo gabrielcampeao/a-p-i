@@ -115,6 +115,56 @@ describe('environment validation', () => {
       expect(() => validateEnv(production)).not.toThrow();
     });
 
+    describe('database credentials', () => {
+      const withDatabase = (url: string) => ({ ...production, DATABASE_URL: url });
+
+      it.each([
+        ['the documented development default', 'postgresql://sentinelops:sentinelops@db:5432/app'],
+        ['the image default', 'postgresql://postgres:postgres@db:5432/app'],
+        ['a well-known password', 'postgresql://app:Password@db:5432/app'],
+        ['a password equal to the user name', 'postgresql://reporting:reporting@db:5432/app'],
+        ['no password at all', 'postgresql://app@db:5432/app'],
+      ])('refuses %s', (_label, url) => {
+        expect(() => validateEnv(withDatabase(url))).toThrow(/DATABASE_URL/);
+      });
+
+      it('accepts a generated password, including one that needs URL encoding', () => {
+        expect(() =>
+          validateEnv(withDatabase('postgresql://app:Vq7r%2FT2m%40Z9xLp4@db:5432/app')),
+        ).not.toThrow();
+      });
+
+      it('accepts certificate authentication, which carries no password', () => {
+        expect(() =>
+          validateEnv(withDatabase('postgresql://app@db:5432/app?sslcert=/run/secrets/client.crt')),
+        ).not.toThrow();
+      });
+
+      it('leaves development alone', () => {
+        expect(() =>
+          validateEnv({
+            ...valid,
+            DATABASE_URL: 'postgresql://sentinelops:sentinelops@localhost/app',
+          }),
+        ).not.toThrow();
+      });
+    });
+
+    it('refuses a long secret with almost no distinct characters', () => {
+      expect(() => validateEnv({ ...production, JWT_SECRET: 'a'.repeat(40) })).toThrow(
+        /JWT_SECRET looks low-entropy/,
+      );
+      expect(() =>
+        validateEnv({ ...production, JWT_REFRESH_SECRET: 'abababababababababababababababab' }),
+      ).toThrow(/JWT_REFRESH_SECRET looks low-entropy/);
+    });
+
+    it('refuses a wildcard hidden inside an origin list', () => {
+      expect(() =>
+        validateEnv({ ...production, CORS_ORIGINS: 'https://app.example.com, *' }),
+      ).toThrow(/CORS_ORIGINS/);
+    });
+
     it('refuses secrets that still look like the shipped placeholders', () => {
       // The single most likely production mistake: copying .env.example and changing only
       // the database URL.
