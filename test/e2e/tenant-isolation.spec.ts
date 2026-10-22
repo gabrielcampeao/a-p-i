@@ -32,6 +32,8 @@ describe('Tenant isolation (e2e)', () => {
 
   /** Every resource alpha owns, to be probed from beta. */
   let alphaResources: {
+    alertId: string;
+    alertIncidentId: string;
     serviceId: string;
     teamId: string;
     policyId: string;
@@ -110,7 +112,21 @@ describe('Tenant isolation (e2e)', () => {
       .send({ name: 'alpha key', scopes: ['alerts:ingest'] })
       .expect(201);
 
+    const alphaKey = await createApiKey(context, alpha.owner);
+    const alert = await http(context)
+      .post('/v1/alerts')
+      .set('x-api-key', alphaKey)
+      .send({
+        source: 'prometheus',
+        serviceId: service.id,
+        severity: 'SEV2',
+        title: 'Alpha private alert',
+      })
+      .expect(202);
+
     alphaResources = {
+      alertId: (alert.body as { alertId: string }).alertId,
+      alertIncidentId: (alert.body as { incidentId: string }).incidentId,
       serviceId: service.id,
       teamId: team.body.id as string,
       policyId: policy.body.id as string,
@@ -141,6 +157,8 @@ describe('Tenant isolation (e2e)', () => {
       ['postmortem', () => `/v1/postmortems/${alphaResources.postmortemId}`],
       ['webhook', () => `/v1/webhooks/${alphaResources.webhookId}`],
       ['webhook deliveries', () => `/v1/webhooks/${alphaResources.webhookId}/deliveries`],
+      ['alert', () => `/v1/alerts/${alphaResources.alertId}`],
+      ['current runbook version', () => `/v1/runbooks/${alphaResources.runbookId}/current`],
     ])('returns 404 for a foreign %s, never 403', async (_label, path) => {
       const response = await http(context).get(path()).set(asBeta());
 
@@ -366,6 +384,32 @@ describe('Tenant isolation (e2e)', () => {
         expect(serialised).not.toContain('Alpha private incident');
         expect(serialised).not.toContain('Confidential internal analysis');
       }
+    });
+
+    it.each([
+      [
+        'incidents filtered by a foreign service',
+        () => `/v1/incidents?serviceId=${alphaResources.serviceId}`,
+      ],
+      [
+        // The incident the alpha alert actually opened: filtering by an incident with no
+        // alerts would come back empty whether or not the tenant scope held.
+        'alerts filtered by the foreign incident they belong to',
+        () => `/v1/alerts?incidentId=${alphaResources.alertIncidentId}`,
+      ],
+      [
+        'audit logs filtered by a foreign actor',
+        () => `/v1/audit-logs?actorId=${alphaResources.userId}`,
+      ],
+      ['postmortems', () => '/v1/postmortems'],
+      ['runbooks', () => '/v1/runbooks'],
+      ['failed jobs', () => '/v1/jobs/failed'],
+    ])('returns nothing of the other tenant for %s', async (_label, path) => {
+      // A filter naming another tenant's id must narrow the caller's own rows, not widen
+      // the query to the other tenant's.
+      const response = await http(context).get(path()).set(asBeta()).expect(200);
+      const serialized = JSON.stringify(response.body);
+      for (const id of Object.values(alphaResources)) expect(serialized).not.toContain(id);
     });
 
     it('scopes API key listings per tenant', async () => {
