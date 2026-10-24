@@ -24,6 +24,7 @@ import { CurrentOrg, CurrentUser } from '../auth/decorators/current-principal.de
 import { RequirePermissions } from '../auth/decorators/require-permissions.decorator';
 import type { UserPrincipal } from '../auth/principal';
 import { Permission } from '../auth/rbac/permissions';
+import { RateLimit } from '../common/rate-limit/rate-limit.guard';
 import { OrganizationsService } from './organizations.service';
 
 export class UpdateOrganizationDto {
@@ -108,6 +109,9 @@ export class OrganizationsController {
   @Post('members')
   @HttpCode(HttpStatus.CREATED)
   @RequirePermissions(Permission.MemberInvite)
+  // Per inviting user. Anyone can create an organization and so reach this endpoint, and
+  // the response distinguishes an existing account from a new one.
+  @RateLimit('memberInvite')
   @ApiOperation({
     summary: 'Add a member',
     description:

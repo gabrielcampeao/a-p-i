@@ -93,7 +93,10 @@ export class AppConfigService {
     return this.get('EMAIL_VERIFICATION_TTL');
   }
 
-  get rateLimits(): Record<'global' | 'login' | 'passwordReset' | 'alertIngest', RateLimitRule> {
+  get rateLimits(): Record<
+    'global' | 'login' | 'registration' | 'passwordReset' | 'alertIngest' | 'memberInvite',
+    RateLimitRule
+  > {
     return {
       global: {
         limit: this.get('RATE_LIMIT_GLOBAL'),
@@ -102,6 +105,14 @@ export class AppConfigService {
       login: {
         limit: this.get('RATE_LIMIT_LOGIN'),
         windowSeconds: this.get('RATE_LIMIT_LOGIN_WINDOW'),
+      },
+      registration: {
+        limit: this.get('RATE_LIMIT_REGISTRATION'),
+        windowSeconds: this.get('RATE_LIMIT_REGISTRATION_WINDOW'),
+      },
+      memberInvite: {
+        limit: this.get('RATE_LIMIT_MEMBER_INVITE'),
+        windowSeconds: this.get('RATE_LIMIT_MEMBER_INVITE_WINDOW'),
       },
       passwordReset: {
         limit: this.get('RATE_LIMIT_PASSWORD_RESET'),

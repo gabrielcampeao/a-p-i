@@ -34,14 +34,14 @@ export class AuthController {
   ) {}
 
   @Public()
-  @RateLimit('login')
+  @RateLimit('registration')
   @Post('register')
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({
     summary: 'Create an organization and its first user',
     description:
-      'The created user becomes the OWNER of the new organization. Rate limited under ' +
-      'the same policy as login, since both mint sessions.',
+      'The created user becomes the OWNER of the new organization. Rate limited per client ' +
+      'IP, because the response reveals whether an email is already registered.',
   })
   @ApiOkResponse({ type: AuthTokensResponse })
   register(@Body() dto: RegisterDto, @Req() request: Request): Promise<AuthTokens> {

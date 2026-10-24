@@ -8,7 +8,8 @@ import { sha256 } from '../crypto/crypto.util';
 import type { Principal } from '../../auth/principal';
 import { RateLimiterService } from './rate-limiter.service';
 
-export type RateLimitPolicy = 'global' | 'login' | 'passwordReset' | 'alertIngest';
+export type RateLimitPolicy =
+  'global' | 'login' | 'registration' | 'passwordReset' | 'alertIngest' | 'memberInvite';
 
 export const RATE_LIMIT_KEY = 'rateLimit:policy';
 
@@ -70,12 +71,19 @@ export class RateLimitGuard implements CanActivate {
    * another tenant's budget by sharing an egress IP. Unauthenticated traffic has only the
    * client IP to go on.
    *
+   * Registration is bucketed by IP only; see below.
+   *
    * Login is bucketed by IP *and* the submitted email: by email alone, an attacker could
    * lock a victim out by spending their budget; by IP alone, a distributed spray would
    * get a fresh budget per source address.
    */
   private identity(request: Request & { principal?: Principal }, policy: RateLimitPolicy): string {
     const ip = request.ip ?? 'unknown';
+
+    // Registration is bucketed by IP alone. It answers "an account with this email already
+    // exists", which is necessary for a usable sign-up without an email transport, and a
+    // per-email bucket would give an enumeration script a fresh budget for every address.
+    if (policy === 'registration') return `ip:${ip}`;
 
     if (policy === 'login' || policy === 'passwordReset') {
       const body = request.body as { email?: unknown } | undefined;
