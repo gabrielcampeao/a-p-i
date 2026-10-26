@@ -415,6 +415,50 @@ describe('Queues and workers against real Redis (integration)', () => {
     }
   }, 30_000);
 
+  it('advances a rung once when two jobs for it run at exactly the same time', async () => {
+    // BullMQ is at-least-once: a stalled job re-run while the original is still going. Both
+    // runs are held at the advance UPDATE on the incident row and released together.
+    const { transport } = await services();
+    const send = jest.spyOn(transport, 'send');
+    const service = await serviceWithPolicy();
+    const incident = await openIncident(service.id, 'SEV3'); // first rung five minutes out
+
+    const { EscalationWorker } = await import('../../src/jobs/workers/escalation.worker');
+    const worker = context.app.get(EscalationWorker);
+    const run = (Reflect.get(worker, 'process') as (job: unknown) => Promise<void>).bind(worker);
+    const job = {
+      data: { incidentId: incident.id, organizationId: tenant.organizationId, level: 1, round: 0 },
+      attemptsMade: 0,
+    };
+
+    const { RowLockBarrier } = await import('../helpers/pg-barrier');
+    const barrier = await RowLockBarrier.hold('incidents', incident.id);
+    try {
+      const runs = [run(job), run(job)];
+      await barrier.waitForWaiters(2);
+      await barrier.release();
+      await Promise.all(runs);
+    } catch (error) {
+      await barrier.release().catch(() => undefined);
+      throw error;
+    }
+
+    expect(
+      await context.prisma.incidentTimelineEvent.count({
+        where: { incidentId: incident.id, type: 'ESCALATED' },
+      }),
+    ).toBe(1);
+    expect(
+      await context.prisma.outboxEvent.count({
+        where: { aggregateId: incident.id, eventType: 'incident.escalated' },
+      }),
+    ).toBe(1);
+    await eventually(() => escalationPage(incident.id), 'the page to be sent');
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    expect(send).toHaveBeenCalledTimes(1);
+    send.mockRestore();
+  }, 30_000);
+
   it('dead-letters an escalation that keeps failing, visible only to its own tenant', async () => {
     const { escalation, queues } = await services();
     const { jobId } = await import('../../src/jobs/job-id');

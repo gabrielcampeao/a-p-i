@@ -8,6 +8,7 @@ import {
   type TestContext,
 } from '../helpers/test-app';
 import { createTenant, http, type TenantFixture } from '../helpers/fixtures';
+import { RowLockBarrier } from '../helpers/pg-barrier';
 
 /**
  * The dead-letter API and the audit trail, from the tenant boundary inwards.
@@ -128,11 +129,25 @@ describe('Failed jobs and audit trail (integration)', () => {
     it('enqueues exactly once when retries arrive concurrently', async () => {
       const job = await failedJob(alpha.organizationId);
 
-      const results = await Promise.all(
-        Array.from({ length: 5 }, () =>
-          http(context).post(`/v1/jobs/failed/${job.id}/retry`).set(as(alpha)),
-        ),
-      );
+      // Every retry is held at its claim on the same row before any is allowed through,
+      // so all five really do race - requests that merely arrived close together would
+      // also produce one 202 if they happened to run one after another.
+      const barrier = await RowLockBarrier.hold('failed_jobs', job.id);
+      let results;
+      try {
+        const pending = Array.from({ length: 5 }, () =>
+          http(context)
+            .post(`/v1/jobs/failed/${job.id}/retry`)
+            .set(as(alpha))
+            .then((r) => r),
+        );
+        await barrier.waitForWaiters(5);
+        await barrier.release();
+        results = await Promise.all(pending);
+      } catch (error) {
+        await barrier.release().catch(() => undefined);
+        throw error;
+      }
 
       expect(results.map((r) => r.status).sort()).toEqual([202, 409, 409, 409, 409]);
       expect(context.enqueued).toHaveLength(1);

@@ -13,7 +13,10 @@ export class RowLockBarrier {
   private constructor(private readonly client: Client) {}
 
   /** Opens a transaction that holds FOR UPDATE on one row until release(). */
-  static async hold(table: 'sessions' | 'users', id: string): Promise<RowLockBarrier> {
+  static async hold(
+    table: 'sessions' | 'users' | 'failed_jobs' | 'incidents',
+    id: string,
+  ): Promise<RowLockBarrier> {
     const client = new Client({ connectionString: connectionString() });
     await client.connect();
     await client.query('BEGIN');
