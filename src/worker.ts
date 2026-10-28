@@ -3,6 +3,7 @@ import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { Logger as PinoLogger } from 'nestjs-pino';
 import { AppModule } from './app.module';
+import { attachLogger } from './bootstrap';
 
 /**
  * Worker entrypoint.
@@ -15,7 +16,7 @@ async function bootstrap(): Promise<void> {
   process.env.APP_ROLE ??= 'worker';
 
   const app = await NestFactory.createApplicationContext(AppModule, { bufferLogs: true });
-  app.useLogger(app.get(PinoLogger));
+  attachLogger(app, app.get(PinoLogger));
   app.enableShutdownHooks();
 
   new Logger('Worker').log('SentinelOps worker started');

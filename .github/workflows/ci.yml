@@ -38,6 +38,11 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
 
+      - name: Verify the entrypoints the Dockerfile and npm start run
+        # The build once moved them under dist/src/ and nothing noticed, because nothing
+        # ran the image.
+        run: test -f dist/main.js && test -f dist/worker.js
+
       - name: Verify the OpenAPI document can be generated
         run: npm run openapi:export
 
@@ -205,3 +210,105 @@ jobs:
           fi
           grep -q "METRICS_TOKEN is required in production" /tmp/boot-surfaces.log
           grep -q "DOCS_TOKEN is required in production" /tmp/boot-surfaces.log
+
+  docker-runtime:
+    name: Docker image against real Postgres and Redis
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: docker
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sentinelops_runtime
+          # Not a secret - the database lives for one CI job - but deliberately not a
+          # default, because the production configuration guard refuses defaults.
+          POSTGRES_PASSWORD: ci-runtime-Vq7rT2mZ9xLp4sWn
+          POSTGRES_DB: sentinelops
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U sentinelops_runtime -d sentinelops"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://sentinelops_runtime:ci-runtime-Vq7rT2mZ9xLp4sWn@127.0.0.1:5432/sentinelops?schema=public
+      REDIS_URL: redis://127.0.0.1:6379/0
+      METRICS_TOKEN: ci-metrics-Pr5tYu8iOp1aSd4fGh7jKl0zXc3vBn6m
+      DOCS_TOKEN: ci-docs-Lk9jHg6fDs3aPo0iUy7tRe4wQm1nBv8cXz5a
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          push: false
+          load: true
+          tags: sentinelops:ci
+          cache-from: type=gha
+
+      - name: Apply migrations from the image
+        # The release step as it would run in production: the image's own Prisma CLI and
+        # migration files against an empty database.
+        run: docker run --rm --network host -e DATABASE_URL sentinelops:ci npx prisma migrate deploy
+
+      - name: Start the API and the worker in production mode
+        run: |
+          common=(--network host -e NODE_ENV=production -e DATABASE_URL -e REDIS_URL
+            -e METRICS_TOKEN -e DOCS_TOKEN -e CORS_ORIGINS=https://app.example.com
+            -e JWT_SECRET=Q1hK3mZp8vRt6wYs2bNc9fJd5gLq7aUe0iOz4xTv
+            -e JWT_REFRESH_SECRET=Zt7yWq2nRb5vKc8mJf3dLp6sXa9gHe1uOi4zTx0V
+            -e WEBHOOK_SIGNING_SECRET=Mk4pTz9sVb2nQc7yJd5wLr8fGa3hXe6uOi1zRt0B)
+          docker run -d --name api "${common[@]}" -e APP_ROLE=api -e PORT=3000 sentinelops:ci
+          docker run -d --name worker "${common[@]}" -e APP_ROLE=worker sentinelops:ci
+
+      - name: Wait for readiness
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/health/ready > /tmp/ready.json; then
+              cat /tmp/ready.json; exit 0
+            fi
+            sleep 1
+          done
+          docker logs api; docker logs worker
+          exit 1
+
+      - name: Smoke-test the running API
+        run: |
+          set -euo pipefail
+          # Operator surfaces are closed without their tokens and open with them.
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/metrics)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $METRICS_TOKEN" http://127.0.0.1:3000/metrics)" = 200
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/docs)" = 401
+          # A real write through the whole stack: registration commits and returns tokens.
+          curl -fsS -X POST http://127.0.0.1:3000/v1/auth/register \
+            -H 'content-type: application/json' \
+            -d '{"email":"owner@runtime.ci","password":"a-long-runtime-ci-password","name":"CI","organizationName":"Runtime CI","organizationSlug":"runtime-ci"}' \
+            | grep -q '"accessToken"'
+          # The worker is consuming: its logs say it started.
+          docker logs worker 2>&1 | grep -q "worker started"
+
+      - name: Stop gracefully
+        run: |
+          set -euo pipefail
+          # docker stop sends SIGTERM and escalates to SIGKILL after the timeout. Exit code
+          # 137 would mean the process had to be killed rather than shutting down.
+          docker stop --time 30 api worker
+          for name in api worker; do
+            code=$(docker inspect -f '{{.State.ExitCode}}' "$name")
+            echo "$name exited with $code"
+            docker logs "$name" 2>&1 | tail -5
+            test "$code" != 137
+          done
+          docker logs worker 2>&1 | grep -q "Worker stopped"

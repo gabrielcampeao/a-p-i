@@ -5,7 +5,7 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Logger as PinoLogger } from 'nestjs-pino';
 import { AppModule } from './app.module';
 import { AppConfigService } from './config/app-config.service';
-import { configureApp } from './bootstrap';
+import { attachLogger, configureApp } from './bootstrap';
 import { setupSwagger } from './swagger';
 
 async function bootstrap(): Promise<void> {
@@ -16,7 +16,7 @@ async function bootstrap(): Promise<void> {
   });
 
   const config = app.get(AppConfigService);
-  app.useLogger(app.get(PinoLogger));
+  attachLogger(app, app.get(PinoLogger));
   const logger = new Logger('Bootstrap');
 
   configureApp(app, config);

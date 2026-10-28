@@ -1,9 +1,23 @@
-import { VersioningType } from '@nestjs/common';
+import { type LoggerService, VersioningType } from '@nestjs/common';
+import type { INestApplicationContext } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import compression from 'compression';
 import helmet from 'helmet';
 import { json, urlencoded } from 'express';
 import type { AppConfigService } from './config/app-config.service';
+
+/**
+ * Installs the application logger and releases the log lines buffered during startup.
+ *
+ * With bufferLogs, NestFactory.create() only flushes the buffer when the HTTP server
+ * starts listening - useLogger() alone does not. The worker role never listens, so its
+ * logs stayed in the in-memory buffer for the life of the process: a production worker
+ * wrote nothing at all, and the buffer grew with every job. Flushing here covers both roles.
+ */
+export function attachLogger(app: INestApplicationContext, logger: LoggerService): void {
+  app.useLogger(logger);
+  app.flushLogs();
+}
 
 /**
  * Everything that turns a bare Nest application into the SentinelOps HTTP surface.

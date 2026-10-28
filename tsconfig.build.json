@@ -1,4 +1,15 @@
 {
   "extends": "./tsconfig.json",
-  "exclude": ["node_modules", "test", "dist", "coverage", "**/*.spec.ts", "scripts"]
+  "compilerOptions": {
+    // Pinned so the output layout cannot move. With prisma/ in the compiled set the
+    // inferred root became the repository root, the entrypoint landed at dist/src/main.js,
+    // and `node dist/main.js` - the Dockerfile CMD and `npm start` - failed to start.
+    "rootDir": "./src",
+    // A release build is always a full build. Nest deletes dist/ first, but incremental
+    // build info lives outside it, so tsc concluded nothing had changed and emitted only
+    // the files edited since the last run - a dist/ with one directory in it.
+    "incremental": false
+  },
+  // prisma/seed*.ts run through tsx and are not part of the application build.
+  "exclude": ["node_modules", "test", "dist", "coverage", "**/*.spec.ts", "scripts", "prisma"]
 }
