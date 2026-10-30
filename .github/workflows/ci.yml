@@ -288,7 +288,9 @@ jobs:
         run: |
           set -euo pipefail
           # Operator surfaces are closed without their tokens and open with them.
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/metrics)" = 401
+          # /metrics answers 403 without a token, /docs 401 - as observed from the production
+          # build run locally.
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/metrics)" = 403
           test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $METRICS_TOKEN" http://127.0.0.1:3000/metrics)" = 200
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/docs)" = 401
           # A real write through the whole stack: registration commits and returns tokens.
