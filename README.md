@@ -266,6 +266,9 @@ Required everywhere:
 | `JWT_REFRESH_SECRET` | ≥32 chars, must differ from `JWT_SECRET` |
 | `WEBHOOK_SIGNING_SECRET` | ≥32 chars, also derives the key that encrypts endpoint secrets |
 
+Optional: `WEBHOOK_SIGNING_SECRET_PREVIOUS` lists retired signing secrets, comma-separated,
+during a key rotation (see [Rotating secrets](docs/SECURITY.md#rotating-secrets)).
+
 Required in production when the corresponding surface is enabled:
 
 | Variable | Required when | Notes |
@@ -284,8 +287,13 @@ of the signing secrets — a bearer token handed to a scraper travels much furth
 signing key should.
 
 Production additionally **refuses to start** if any secret or token still contains a
-placeholder from `.env.example`, if `CORS_ORIGINS` is `*`, if `LOG_PRETTY` is on, or if
-`ALLOW_PRIVATE_WEBHOOK_TARGETS` is enabled. Failing to boot is the correct response to a
+placeholder from `.env.example` or has fewer than 10 distinct characters, if `DATABASE_URL`
+has no password or a well-known default one (including this repository's development
+credentials), if `CORS_ORIGINS` contains `*`, if `LOG_PRETTY` is on, or if
+`ALLOW_PRIVATE_WEBHOOK_TARGETS` is enabled.
+
+`.env.test` is read only when `NODE_ENV=test`; in every other mode only `.env` fills in
+unset variables, and real environment variables always win. Failing to boot is the correct response to a
 configuration that would be quietly insecure.
 
 `APP_ROLE` selects the topology: `api` (HTTP only), `worker` (queue consumers only) or
@@ -297,7 +305,7 @@ The full list, with defaults and explanations, is in [`.env.example`](.env.examp
 
 ## Database
 
-26 tables. Every table holding customer data carries `organization_id`, and every index
+28 tables. Every table holding customer data carries `organization_id`, and every index
 supporting a list query leads with it.
 
 ```
@@ -484,6 +492,13 @@ Every job is idempotent, because at-least-once delivery means they genuinely do 
   idempotent steps after it.
 - Webhook delivery converges on one `WebhookDelivery` row per `(endpoint, event)`. The last
   failed attempt marks the delivery `FAILED`, so the maintenance sweep never re-queues it.
+- Notifications claim a dedupe key in `notification_deliveries` before sending, so a
+  retried, re-delivered or re-enqueued job does not page twice — even after BullMQ has
+  forgotten the job. The one unavoidable window is a crash after the provider accepted a
+  message and before it is recorded as sent; that message is sent again after a two-minute
+  lease.
+- A webhook delivery is claimed with a conditional update before it is sent, so two runs of
+  the same delivery send once; a claim abandoned by a crashed worker expires.
 - Producers pass deterministic job ids built by `src/jobs/job-id.ts`, so a duplicate enqueue
   is ignored. BullMQ rejects ids containing `:` in most shapes; building ids by hand is how
   every escalation enqueue once failed, so nothing else constructs them.
@@ -554,8 +569,10 @@ npm run lint && npm run typecheck && npm run build
 Integration and E2E need the datastores running (`docker compose up -d postgres redis`)
 and a migrated test database. Nothing in them is mocked except, in most suites, the queue
 producer; `test/integration/queues.spec.ts` runs the real BullMQ workers (on Redis database
-2) and `test/integration/redis-outage.spec.ts` runs the API against a Redis that never
-answers:
+2), `test/integration/redis-outage.spec.ts` runs the API against a Redis that never
+answers, and `test/integration/rate-limit-outage.spec.ts` cuts and restores Redis through a
+proxy. Race tests in `session-races.spec.ts`, `failed-jobs.spec.ts` and `queues.spec.ts` use
+a row-lock barrier (`test/helpers/pg-barrier.ts`) to force the interleaving they test:
 
 ```bash
 export DATABASE_URL='postgresql://sentinelops:sentinelops@localhost:5432/sentinelops_test?schema=public'
@@ -591,12 +608,12 @@ Run migrations as a release step, then the API and workers as separate services:
 ```bash
 npx prisma migrate deploy                     # release
 node dist/main.js     # APP_ROLE=api
-node dist/worker.js   # APP_ROLE=worker
+node dist/main.js     # APP_ROLE=worker (or: node dist/worker.js)
 ```
 
-**Graceful shutdown** is wired through Nest's shutdown hooks: on `SIGTERM` the HTTP server
-stops accepting connections, BullMQ workers finish their in-flight jobs before closing,
-and the Postgres and Redis pools are closed. Nothing is abandoned half-done, which is what
+**Graceful shutdown** is wired through Nest's shutdown hooks: on `SIGTERM` the BullMQ workers
+first finish their in-flight jobs, then the HTTP server closes, then the queues and the
+Postgres and Redis connections close. Nothing is abandoned half-done, which is what
 makes a rolling deploy safe.
 
 Nothing is cloud-specific. It runs anywhere that can run a container with a Postgres and a
@@ -651,12 +668,16 @@ interesting than one that knows where its edges are.
 - **Single-region assumptions.** No read replicas, no partitioning. Both are the right next
   step once alert volume justifies them — see [ADR-0010](docs/DECISIONS.md).
 - **The rate limiter fails open.** A deliberate trade-off, documented, metered and logged.
-- **Webhook secret encryption is keyed from `WEBHOOK_SIGNING_SECRET`.** Rotating that
-  variable makes existing endpoint secrets undecryptable; there is no re-encryption
-  migration.
-- **Duplicate suppression for escalation notifications relies on BullMQ retaining the
-  completed job** (up to an hour or 1,000 jobs). A duplicate escalation job arriving after
-  that window could page twice.
+- **Account existence is observable through registration and invitations**, throttled by
+  rate limits rather than hidden; closing it needs an email transport. See
+  [SECURITY.md](docs/SECURITY.md#account-enumeration).
+- **Notification delivery is effectively-once, not exactly-once.** A crash between a
+  provider accepting a page and the send being recorded re-sends it after the lease.
+- **Rotating `JWT_REFRESH_SECRET` signs everyone out.** Intentional; see
+  [Rotating secrets](docs/SECURITY.md#rotating-secrets).
+- **Keep `pg` on 8.x.** Prisma 7.10's query interpreter issues overlapping queries on a
+  transaction's connection; `pg` 8 queues them with a deprecation warning, `pg` 9 will reject
+  them. Upgrade `pg` only with a Prisma release that fixes it.
 
 ---
 

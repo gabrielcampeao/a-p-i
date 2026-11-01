@@ -136,6 +136,7 @@ sentinelops_jobs_processed_total{queue,job,outcome}
 sentinelops_job_duration_seconds_bucket{queue,job,le}
 sentinelops_dead_letter_jobs_total{queue,job}
 sentinelops_webhook_deliveries_total{outcome}           delivered|retry|rejected|blocked|error
+sentinelops_notifications_total{reason,outcome}         sent|duplicate|failed
 sentinelops_webhook_duration_seconds_bucket{le}
 ```
 
@@ -144,8 +145,9 @@ sentinelops_webhook_duration_seconds_bucket{le}
 ```
 sentinelops_auth_failures_total{reason}
 sentinelops_rate_limited_total{policy}
+sentinelops_rate_limiter_fail_open_total                allowed unchecked: Redis unavailable
 sentinelops_dependency_up{dependency}                   1 healthy, 0 unhealthy
-sentinelops_database_query_duration_seconds_bucket{operation,le}
+sentinelops_database_query_duration_seconds_bucket{operation,le}   readiness probes only
 ```
 
 `reason` is a fixed set chosen in code, including `session_revoked` (an access token whose
@@ -206,6 +208,8 @@ Symptoms, not causes. These are the ones worth waking someone for.
 | Escalation not scheduled | `increase(escalation_schedule_failures_total[5m]) > 0` | Redis refused the job; the sweep re-arms it within a minute or two, but a sustained rate means paging is degraded |
 | Escalation dead letters | `increase(dead_letter_jobs_total{queue=~"escalation\|notifications"}[15m]) > 0` | A page was permanently lost. Page. |
 | Dead letters | `increase(dead_letter_jobs_total[1h]) > 0` | Work was permanently lost |
+| Rate limiter degraded | `increase(rate_limiter_fail_open_total[5m]) > 0` | Requests are being served without rate limiting |
+| Notifications failing | `rate(notifications_total{outcome="failed"}[10m]) > 0` | The paging transport is refusing messages |
 | Webhook failures | `rate(webhook_deliveries_total{outcome!="delivered"}[10m]) > 0.5` | Customers are not being notified |
 | Deduplication broken | `rate(alerts_ingested_total{outcome="created"}[10m])` spiking | A pager storm is starting |
 | Outbox stalled | `pg_query: count(*) FROM outbox_events WHERE published_at IS NULL AND occurred_at < now() - interval '5 minutes'` | The relay has stopped |

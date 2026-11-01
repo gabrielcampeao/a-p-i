@@ -42,13 +42,32 @@ unbounded input is a free CPU-burning primitive.
 
 ### Account enumeration
 
-Both places where it would leak are closed:
+Closed:
 
 - **Login.** A nonexistent account still verifies the submitted password against a real
   precomputed Argon2 hash, so the response takes the same time. A unit test asserts that
   this path does measurable work — if the dummy hash were malformed, `verify` would fail
   instantly and the side channel this exists to close would be wide open.
 - **Password reset.** Always returns 202, whether or not the address is registered.
+
+Not closed, deliberately — **an accepted risk, mitigated by rate limiting**:
+
+- **Registration** answers `409 EMAIL_ALREADY_REGISTERED`.
+- **Inviting a member** creates an account (and returns a one-time password) for a new
+  address, but only a pending invitation for an existing one. Anyone can reach this by
+  creating an organization.
+
+Making either response uniform needs a channel to the address itself — "check your email" —
+and this project has no email transport. Without one, a uniform registration response
+would leave the person with the taken address unable to find out why sign-up did nothing,
+and a uniform invite response could not hand over a one-time password. So the responses stay
+honest and the volume is bounded instead: registration has its own rate-limit policy
+**bucketed by client IP alone** (`RATE_LIMIT_REGISTRATION`, default 10 per hour), and inviting
+is limited **per inviting user** (`RATE_LIMIT_MEMBER_INVITE`, default 30 per hour).
+Registration used to share the login policy, whose bucket includes the submitted email, so a
+script changing the address on every request got a fresh budget each time;
+`test/integration/enumeration-limits.spec.ts` fails with that bucketing, even at the same
+limit. With an email transport, both flows should move to a uniform response.
 
 ### Tokens
 
@@ -110,6 +129,14 @@ the refresh had just appended live. Rotation now takes `SELECT … FROM users �
 and every revocation takes `FOR UPDATE` before running its `UPDATE` as a fresh statement.
 `test/integration/auth-sessions.spec.ts` races the two; with the lock removed the test fails
 on every run.
+
+`test/integration/session-races.spec.ts` forces these interleavings rather than hoping for
+them: a separate connection holds a lock on the session row, the refresh and the revocation
+queue behind it in a known order, `pg_stat_activity` confirms both are waiting, and only
+then is the lock released. The logout, logout-all and password-reset races each fail with
+`lockUser` turned into a no-op; the refresh-versus-refresh race fails without the
+conditional claim. An earlier version fired requests with `Promise.all` and passed with the
+lock removed.
 
 ### Logout only revokes the caller's own sessions
 
@@ -343,16 +370,29 @@ victim out by spending their budget. By IP alone, a distributed spray gets a fre
 per source address. The email is hashed so an address never lands in a Redis key, where it
 would show up in `SCAN` output and slow logs.
 
-### The limiter fails open
+### The limiter fails open — a design decision
 
-If Redis is unreachable, requests are allowed, an error is logged, and
-`sentinelops_rate_limited_total` stops moving.
+If Redis is unreachable, requests are allowed without a rate-limit check.
 
-This is a deliberate trade-off. Failing closed would convert a cache outage into a total
-authentication outage, which is the larger incident — and the instance is already failing
-its readiness probe and being drained. The alternative is defensible for a system where
-brute-force resistance outranks availability; that is not this one, and the choice is
-metered and logged rather than silent.
+Failing closed would turn a cache outage into a total authentication and ingestion outage —
+the larger incident, for a system whose job is to keep paging people while other things
+are broken. The instance is already failing its readiness probe and being drained, and
+Postgres, the source of truth, is unaffected. The alternative is defensible for a system
+where brute-force resistance outranks availability; that is not this one.
+
+What makes the decision acceptable is that the degraded mode is visible:
+
+- `sentinelops_rate_limiter_fail_open_total` counts every request allowed unchecked —
+  alert on any increase;
+- one error line at most every 10 seconds, with a count of the lines it suppressed, and
+  without the rate-limit key (which identifies the caller) — a log line per request would
+  bury everything else during exactly the incident an operator is trying to read;
+- readiness reports Redis down.
+
+Recovery needs no restart. `test/integration/rate-limit-outage.spec.ts` puts Redis behind a
+TCP proxy it controls: limits are enforced, the proxy is cut and requests past the limit are
+served while the counter moves and readiness fails, then the proxy returns and limits are
+enforced again.
 
 ---
 
@@ -392,8 +432,22 @@ replaced. An unbounded header would end up in logs, metric labels and error bodi
 | Refresh tokens | SHA-256 stored, raw value only in the response that mints it |
 | API keys | SHA-256 stored, returned once |
 | Webhook secrets | AES-256-GCM at rest, returned once, excluded from every serialisation |
-| JWT keys | Environment only, length-validated, placeholder-checked in production |
-| Database URL | Environment only, never in an error body |
+| JWT keys | Environment only, length-validated, placeholder- and entropy-checked in production |
+| Database URL | Environment only, never in an error body; default credentials refused in production |
+
+### Rotating secrets
+
+| Secret | What rotation does | Procedure |
+| --- | --- | --- |
+| `WEBHOOK_SIGNING_SECRET` (encrypts endpoint secrets) | Nothing breaks if the old key is listed | Deploy the new value with the old one in `WEBHOOK_SIGNING_SECRET_PREVIOUS`. A secret read with a retired key is re-encrypted under the current key, and the hourly maintenance sweep migrates endpoints that deliver nothing; it logs any secret no configured key can decrypt. Once the sweep reports nothing left, remove the old key. Customers' endpoint secrets do not change. |
+| `JWT_SECRET` | Every access token stops verifying | Accepted: access tokens live 15 minutes and clients refresh. |
+| `JWT_REFRESH_SECRET` | Every refresh token stops verifying; everyone signs in again | There is deliberately no previous-key acceptance: a rotation of this key is usually a response to its compromise, where forcing re-authentication is the point. |
+| `METRICS_TOKEN`, `DOCS_TOKEN` | Scrapers and doc readers with the old token get 403/401 | Update the scraper configuration in the same change. |
+
+`test/integration/webhook-secret-rotation.spec.ts` rotates through three keys against a real
+receiver: deliveries keep verifying with the customer's unchanged secret, ciphertexts are
+migrated, and a key rotated without listing the old one fails the delivery visibly — with
+the reason recorded on the delivery — rather than leaving it stuck.
 
 The webhook service has a single `toPublic` mapper, and it is the only serialisation that
 leaves the service. A field added to the model cannot leak through a controller by accident.
@@ -452,7 +506,18 @@ write-up, with evidence and remaining risks, is in
 [`docs/security-audit/relatorio-remediacao-seguranca.md`](security-audit/relatorio-remediacao-seguranca.md) (pt-BR, with a PDF rendering); the
 original audit report is kept unchanged alongside it.
 
-Security: SSRF bypass through normalised IPv6 forms (F9, High); logout revoking sessions
+A final hardening pass then ran the main security and reliability fixes against their
+regression tests with the protection removed (each listed in the remediation report), replaced timing-based race tests with forced interleavings, ran the
+production build, and probed the SSRF validator with 48 hostile URLs against real DNS (no
+bypass found). It found and fixed further defects: the production build could not start
+(`dist/main.js` missing), a worker started through `main.js` wrote no logs, `.env.test` was
+loaded in production, default database credentials and low-entropy secrets were accepted in
+production, registration's rate-limit bucket let enumeration scripts reset their budget,
+concurrent runs of one webhook delivery both sent, duplicate notifications depended on
+BullMQ job retention, webhook key rotation made every endpoint secret unreadable, and the
+rate limiter's fail-open mode had no metric.
+
+Earlier in the review: SSRF bypass through normalised IPv6 forms (F9, High); logout revoking sessions
 it did not own (F8); access tokens surviving revocation by up to their full lifetime; a
 logout/refresh race leaving a live session; non-consensual organization membership.
 

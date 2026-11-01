@@ -1,6 +1,6 @@
 # Database
 
-PostgreSQL 16. 26 tables and 15 enums, managed with Prisma Migrate. The schema is
+PostgreSQL 16. 28 tables and 16 enums, managed with Prisma Migrate. The schema is
 [`prisma/schema.prisma`](../prisma/schema.prisma); the migrations are the source of truth
 for what is actually in a database.
 
@@ -34,6 +34,7 @@ the right answer for a compliance regime that demands it.
 Organization
 ├── Membership ──── User ──── Session                (refresh token chain, per organization)
 ├── Invitation ───── User                             (pending consent to join)
+├── NotificationDelivery                              (durable duplicate suppression)
 │                      ├───── PasswordResetToken
 │                      └───── EmailVerificationToken
 ├── Team ─────────── TeamMember
@@ -62,6 +63,7 @@ Organization
 | `sessions` | `family`, `parent_session_id`, `rotated_at` | The rotation chain that makes reuse detectable |
 | `sessions` | `organization_id` | The organization the chain was signed into; refresh keeps it |
 | `invitations` | `organization_id`, `user_id`, `expires_at` | An offer an existing account must accept |
+| `notification_deliveries` | `dedupe_key` (unique), `status`, `claimed_at` | Claimed before a page is sent, so a retried or re-enqueued job cannot send it twice; purged after 30 days |
 | `incidents` | `number` | Per-tenant sequence, rendered as `INC-42` |
 | `incidents` | `active_dedup_key` | Fingerprint held while open; see below |
 | `incidents` | `version` | Optimistic concurrency |
@@ -183,7 +185,7 @@ npx prisma migrate status                    # what is applied where
 npm run db:reset                             # drop, re-migrate, re-seed (local only)
 ```
 
-Three migrations ship:
+Four migrations ship:
 
 1. **`20260101000000_init`** — tables, enums, foreign keys, indexes. Generated with
    `prisma migrate diff --from-empty`, which needs no database connection.
@@ -194,6 +196,8 @@ Three migrations ship:
    and the `invitations` table, from the 2026-09 remediation review. The column is nullable:
    rows that predate it are pinned on their next refresh when the user has exactly one
    membership, and otherwise have to sign in again.
+4. **`20260916000000_notification_deliveries`** — durable notification duplicate
+   suppression, with CHECKs tying `sent_at` to the `SENT` status.
 
 CI applies the migrations to an empty database and then runs
 `prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code`,
