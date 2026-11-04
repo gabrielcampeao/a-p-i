@@ -236,14 +236,15 @@ that, not instead of it.
 
 ## ADR-0014: Notification transports are out of scope
 
-**Decision.** `NotificationWorker` logs what it would send. No email, SMS or chat provider
-is integrated.
+**Decision.** The bound `NotificationTransport` logs what it would send. No email, SMS or
+chat provider is integrated; one is added by binding another implementation to that
+token.
 
 **Why.** A provider integration is credentials, a vendor SDK and a sandbox account. It
 demonstrates nothing this project is not already showing, while the parts that do carry the
 interesting failure modes — the queue, the retry policy, the dead-letter path, the
-idempotency key, re-reading membership before sending so a removed employee is not paged —
-are all real.
+durable duplicate suppression, re-reading membership before sending so a removed employee
+is not paged — are all real.
 
 **Consequence.** Password reset and email verification tokens are logged in development so
 those flows are exercisable end to end. Both log lines are unreachable in production.

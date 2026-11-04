@@ -160,11 +160,18 @@ row and either replays the stored response or reports that the original is still
 A failed attempt releases the row, so a client can retry the same key and actually
 succeed.
 
-**Job-level**, for at-least-once queue delivery. Producers pass deterministic `jobId`s so
-BullMQ rejects duplicate enqueues; consumers converge on a conditional `UPDATE` that only
-moves forward. Escalation is the sharpest case, because a duplicate would wake someone at
-3am: progress is the pair `(round, level)`, and a replayed job finds the incident already
-past that point and exits.
+**Job-level**, for at-least-once queue delivery. Producers pass deterministic job ids
+(`src/jobs/job-id.ts`) so BullMQ ignores duplicate enqueues while it still remembers the
+job; consumers converge on state in Postgres, which does not forget:
+
+- Escalation advances on a conditional `UPDATE` of `(round, level)`, committed with its
+  timeline entry and outbox event. A replayed job finds the incident already past that point
+  and exits; a retry of a rung that already committed resumes only the idempotent steps.
+- A notification claims its dedupe key in `notification_deliveries` before sending.
+- A webhook delivery is claimed with a conditional status update before sending.
+
+The two claims carry a lease, so work abandoned by a crashed worker is taken over rather
+than stuck.
 
 ---
 
@@ -218,11 +225,11 @@ is how one queue quietly ends up without dead-lettering.
 | Failure | Behaviour |
 | --- | --- |
 | PostgreSQL unavailable | `/health/ready` 503 and the instance is drained; `/health/live` stays green so it is not restarted for a blip. Requests fail with an opaque 500; the detail is in the log. |
-| Redis unavailable | Rate limiting fails **open** with an error log and a counter. Queue producers fail, so mutations that enqueue return 500 rather than silently not scheduling. Readiness reports degraded. |
-| Worker crashes | BullMQ returns the job to the queue after its lock expires; another worker takes it. Idempotent consumers make the re-run safe. |
+| Redis unavailable | Rate limiting fails **open**, counted in `rate_limiter_fail_open_total` and logged at most every 10 s. Queue producers fail fast (no offline queue, bounded timeouts) instead of hanging requests. An incident still commits and returns 201; the maintenance sweep re-arms escalation that could not be queued. Readiness reports degraded. |
+| Worker crashes | BullMQ returns the job to the queue after its lock expires; another worker takes it. Consumers are idempotent, and a delivery or notification claimed by the dead worker is taken over when its lease expires. |
 | Webhook endpoint down | Retried with exponential backoff. Consecutive failures past the threshold auto-disable the endpoint so a decommissioned receiver does not consume attention live endpoints need. |
 | Webhook returns 500 | Retried. A 4xx is not — the endpoint understood us and refused; 408 and 429 are the exceptions since both invite a retry. |
-| Webhook times out | Socket destroyed at the configured timeout, counted as a retryable failure. |
+| Webhook times out | The whole exchange is bounded by the configured timeout, not just socket idleness; counted as a retryable failure. The last failed attempt marks the delivery `FAILED`. |
 | Duplicate alerts | Deduplicated by `externalId` and by fingerprint. |
 | Duplicate requests | Idempotency key replays the original response. |
 | Concurrent incident edits | Optimistic concurrency: the second writer gets 409 `CONCURRENT_MODIFICATION` and can reload, rather than silently overwriting. |
