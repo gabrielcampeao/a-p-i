@@ -84,6 +84,7 @@ Testes executados: `test/e2e/tenant-isolation.spec.ts` (leituras, escritas, refe
 | T2 | Qualidade de teste | Corridas de retry de job falho e escalonamento duplicado dependiam de tempo | Barreira de lock de linha | `5fe0fe6` | Sim: sem a condição de status, 4 retries extras; sem a condição de progresso, 2 escalonamentos |
 | B1 | **Produção** | `dist/main.js` não existia (entrypoint em `dist/src/`): a imagem e `npm start` não iniciavam | `rootDir` fixado, `prisma/` excluído, build não incremental | `f3db620` · `tsconfig.build.json` | Verificação no CI e na validação local |
 | B2 | **Produção** | Worker iniciado por `main.js` não escrevia nenhum log (buffer do Nest só esvaziado no `listen`) | `attachLogger` esvazia o buffer | `f3db620` · `bootstrap.ts` | Sim: sem o flush, `bootstrap-logging.spec.ts` falha |
+| CI1 | **CI** | As duas verificações de "falha fechada" do job `docker` usavam `if docker run ... \| tee log`; o GitHub executa passos como `bash -e` sem `pipefail`, então o `if` testava o status do `tee` (sempre 0) e o job **falharia em toda execução** mesmo com a aplicação recusando corretamente a configuração — e o job `docker-runtime` (`needs: docker`) nunca rodaria | `set -o pipefail` nos dois passos | commit após `5e43acd` · `.github/workflows/ci.yml` | Sim: os passos do workflow anterior, executados localmente com `bash -e` contra o mesmo `dist/main.js` (substituindo `docker run` por um shim que aplica só as variáveis `-e`), saíram com 1; com a correção saíram com 0 e os logs contêm as mensagens de recusa esperadas |
 | B3 | Segurança (config) | `.env.test` (limites 100000, alvos privados permitidos) era carregado em produção | Carregado só com `NODE_ENV=test` | `f3db620` · `config.module.ts` | `config-files.spec.ts` + execução do build (seção 6) |
 
 Também: segunda revisão adversarial de SSRF com 48 URLs contra o validador real e DNS real — nenhum bypass; formas novas viraram testes, e um teste de socket falha sem o `lookup` fixado. Atomicidade do outbox e recuperação de relay interrompido ganharam testes (`37562a1`).
@@ -105,8 +106,11 @@ Ambiente: Windows 10, Node 24.20.0, **PostgreSQL 16.14** e **Redis 7.4.11** reai
 | Ponta a ponta | PASS | 73/73, 3 suítes |
 | `npm audit --audit-level=high` | PASS | 0 vulnerabilidades |
 | Build de produção executado localmente | PASS | ver abaixo |
-| Imagem Docker / `docker compose` | NOT EXECUTED | Docker não instalado |
-| GitHub Actions | NOT EXECUTED | nenhum workflow disparado |
+| Integração, execuções 5 e 6 (verificação final) | PASS | 152/152 cada; 13:21:39–13:23:32 e 13:23:32–13:25:26; sem travamento |
+| E2E e SSRF (verificação final) | PASS | E2E 73/73; `url-safety` + `pinned-http-client` 140/140 |
+| Passos do job `docker` do CI, equivalentes locais | PASS | mesmos comandos e asserções contra `dist/main.js` sem Docker (ver CI1); **não é validação de imagem** |
+| Imagem Docker / `docker compose` | NOT EXECUTED | Docker e Podman não instalados |
+| GitHub Actions | NOT EXECUTED | `gh` não instalado; nenhum push feito; nenhum workflow disparado |
 
 A quarta execução de integração da sessão anterior **não terminou porque a sessão foi interrompida**; seu resultado permanece UNKNOWN e não foi contado acima. As quatro execuções desta validação terminaram normalmente, sem processos pendentes.
 
@@ -135,7 +139,7 @@ Nota de prontidão para produção: **8/10**.
 
 Sustentam a nota: todas as suítes (439 unitários, 152 de integração repetidos 4 vezes, 73 E2E) passaram contra PostgreSQL, Redis e BullMQ reais; as corridas de segurança são determinísticas e a maioria das correções tem teste comprovadamente falhando sem a proteção; o build de produção foi executado e validado.
 
-Impedem nota maior: Docker e CI nunca foram executados, então a imagem entregue não tem evidência de funcionamento; não há transporte real de notificações; e cada rodada anterior de revisão encontrou defeitos sérios que as anteriores declararam ausentes (incluindo um build que não iniciava), o que recomenda executar o pipeline de CI antes de confiar na nota.
+Impedem nota maior: Docker e CI nunca foram executados, então a imagem entregue não tem evidência de funcionamento — e a inspeção do CI já encontrou um defeito (CI1) que teria feito o pipeline falhar sempre, o que mostra que um workflow nunca executado não é evidência; não há transporte real de notificações; e cada rodada anterior de revisão encontrou defeitos sérios que as anteriores declararam ausentes (incluindo um build que não iniciava), o que recomenda executar o pipeline de CI antes de confiar na nota.
 
 ## 9. Commits
 

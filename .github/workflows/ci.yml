@@ -176,6 +176,9 @@ jobs:
 
       - name: Verify the image starts and fails closed on bad configuration
         run: |
+          # pipefail is required: GitHub runs steps as `bash -e` without it, so the `if`
+          # below would test tee's exit status (always 0) and fail the job on every run.
+          set -o pipefail
           # Booting with a placeholder secret in production mode must fail. If this
           # succeeds, the configuration guard has regressed.
           if docker run --rm \
@@ -193,6 +196,7 @@ jobs:
 
       - name: Verify the image refuses unprotected operator surfaces in production
         run: |
+          set -o pipefail
           # Real-looking secrets, but no METRICS_TOKEN or DOCS_TOKEN. Both /metrics and
           # /docs default to enabled, so the process must refuse to start rather than
           # expose either one without authentication.
