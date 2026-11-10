@@ -142,7 +142,7 @@ Decisions and their trade-offs: [docs/DECISIONS.md](docs/DECISIONS.md)
 | Concern | Choice | Why |
 | --- | --- | --- |
 | Runtime | Node.js 24 LTS, TypeScript 5.9 (strict) | `noUncheckedIndexedAccess` and friends on |
-| Framework | NestJS 11 | Explicit DI, and guards/interceptors make cross-cutting concerns impossible to forget |
+| Framework | NestJS 11 | Explicit DI; guards and interceptors registered globally apply to every new route by default |
 | Database | PostgreSQL 16 | Constraints, partial-index tricks, advisory locks, `SKIP LOCKED` |
 | ORM | Prisma 7 with the `pg` driver adapter | Typed queries; the connection pool is ours to tune |
 | Cache / queues | Redis 7, BullMQ 5 | Delayed jobs, retries with backoff, atomic Lua |
@@ -513,8 +513,8 @@ that could not be queued.
 ## Observability
 
 **Logs** are structured JSON with the request id, organization and user on every line.
-Serialisers are explicit allow-lists, so a field that is not named cannot leak; a redaction
-list covers the rest.
+Serialisers are explicit allow-lists, so a field that is not named is not emitted; a
+redaction list covers fields logged by other paths.
 
 **Metrics** at `GET /metrics`, served as `text/plain; version=0.0.4` and protected by
 `METRICS_TOKEN` — optional in development, mandatory in production:
@@ -613,8 +613,9 @@ node dist/main.js     # APP_ROLE=worker (or: node dist/worker.js)
 
 **Graceful shutdown** is wired through Nest's shutdown hooks: on `SIGTERM` the BullMQ workers
 first finish their in-flight jobs, then the HTTP server closes, then the queues and the
-Postgres and Redis connections close. Nothing is abandoned half-done, which is what
-makes a rolling deploy safe.
+Postgres and Redis connections close. A job still running when the orchestrator's grace
+period ends (Compose defaults to 10 s) is killed; BullMQ hands it to another worker once
+its lock expires, and the consumers are idempotent, so the cost is a delay, not lost work.
 
 Nothing is cloud-specific. It runs anywhere that can run a container with a Postgres and a
 Redis — Render, Railway, Fly.io, ECS, Kubernetes. Point the health check at `/health/live`
@@ -671,8 +672,10 @@ interesting than one that knows where its edges are.
 - **Account existence is observable through registration and invitations**, throttled by
   rate limits rather than hidden; closing it needs an email transport. See
   [SECURITY.md](docs/SECURITY.md#account-enumeration).
-- **Notification delivery is effectively-once, not exactly-once.** A crash between a
-  provider accepting a page and the send being recorded re-sends it after the lease.
+- **Notifications are processed at least once, with a durable claim per logical
+  notification.** A retry, a duplicate job or a re-enqueue does not send again. A crash after
+  the provider accepted a page and before it was recorded as sent re-sends it after the
+  two-minute lease; closing that window needs an idempotency key supported by the provider.
 - **Rotating `JWT_REFRESH_SECRET` signs everyone out.** Intentional; see
   [Rotating secrets](docs/SECURITY.md#rotating-secrets).
 - **Keep `pg` on 8.x.** Prisma 7.10's query interpreter issues overlapping queries on a

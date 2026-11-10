@@ -149,7 +149,10 @@ jobs:
         run: |
           # A crude but effective guard against the specific mistake of committing a real
           # .env. The example and test files are expected and explicitly excluded.
-          if git ls-files | grep -E '(^|/)\.env$'; then
+          # Listed first, outside the `if`: a failing `git ls-files` piped into the condition
+          # would read as "no match" and pass the check silently.
+          tracked=$(git ls-files)
+          if grep -E '(^|/)\.env$' <<< "$tracked"; then
             echo "A .env file is committed. Remove it and rotate anything it contained."
             exit 1
           fi
