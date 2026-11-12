@@ -1,3 +1,4 @@
+import { eventually } from '../helpers/worker-app';
 import { randomUUID } from 'node:crypto';
 import {
   closeTestApp,
@@ -158,6 +159,35 @@ describe('Idempotency (integration)', () => {
 
     await openIncident(key).expect(201);
     expect(await context.prisma.incident.count()).toBe(1);
+  });
+
+  it('reports, rather than swallows, a failure to record completion', async () => {
+    // Left IN_PROGRESS, the key eventually lets a retry execute the request again, so an
+    // operator has to be able to see that it happened.
+    const { Logger } = await import('@nestjs/common');
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    const update = jest
+      .spyOn(context.prisma.idempotencyKey, 'update')
+      .mockRejectedValueOnce(new Error('database unavailable'));
+
+    try {
+      const key = randomUUID();
+      await openIncident(key).expect(201);
+      // Completion runs on the response's finish event, after the client has its answer.
+      await eventually(
+        () =>
+          Promise.resolve(
+            error.mock.calls.some((call) => String(call[0]).includes('may re-execute the request')),
+          ),
+        'the completion failure to be logged',
+        5_000,
+      );
+      const row = await context.prisma.idempotencyKey.findFirstOrThrow({ where: { key } });
+      expect(row.status).toBe('IN_PROGRESS');
+    } finally {
+      update.mockRestore();
+      error.mockRestore();
+    }
   });
 
   it('takes over an abandoned in-progress record', async () => {

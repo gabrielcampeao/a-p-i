@@ -2,6 +2,7 @@ import {
   type CallHandler,
   type ExecutionContext,
   Injectable,
+  Logger,
   type NestInterceptor,
   SetMetadata,
 } from '@nestjs/common';
@@ -47,6 +48,8 @@ const KEY_PATTERN = /^[A-Za-z0-9_.:-]{16,128}$/;
  */
 @Injectable()
 export class IdempotencyInterceptor implements NestInterceptor {
+  private readonly logger = new Logger(IdempotencyInterceptor.name);
+
   constructor(
     private readonly reflector: Reflector,
     private readonly prisma: PrismaService,
@@ -203,10 +206,21 @@ export class IdempotencyInterceptor implements NestInterceptor {
           completedAt: new Date(),
         },
       })
-      .catch(() => undefined);
+      .catch((error: unknown) => {
+        // The response has already been sent, so this cannot fail the request. It must not
+        // be silent either: the key stays IN_PROGRESS, retries get 409, and once the lock
+        // goes stale a retry takes over and executes the request a second time.
+        this.logger.error(
+          `Could not record completion of idempotency key ${id}; a retry after ${STALE_LOCK_MS}ms may re-execute the request: ${(error as Error).message}`,
+        );
+      });
   }
 
   private async release(id: string): Promise<void> {
-    await this.prisma.idempotencyKey.delete({ where: { id } }).catch(() => undefined);
+    await this.prisma.idempotencyKey.delete({ where: { id } }).catch((error: unknown) => {
+      this.logger.warn(
+        `Could not release idempotency key ${id} after a failed request; retries get 409 until the lock goes stale: ${(error as Error).message}`,
+      );
+    });
   }
 }
