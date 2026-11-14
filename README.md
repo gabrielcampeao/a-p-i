@@ -590,6 +590,26 @@ Coverage thresholds are scoped to the modules where a regression is a security o
 correctness incident, rather than a single global number that controllers could satisfy
 without saying anything about the rules that matter.
 
+### CI
+
+`.github/workflows/ci.yml` splits the work by what each job can prove:
+
+| Job | Needs | Proves |
+| --- | --- | --- |
+| `static` | nothing | lint, typecheck, build, the entrypoints the image runs, the OpenAPI document |
+| `test` | Postgres 16 and Redis 7 service containers | migrations apply, no schema drift, unit tests with coverage thresholds, and the full integration and E2E suites — real queues and workers included |
+| `security` | nothing | no high/critical `npm audit` advisories, no committed `.env` |
+| `docker` | Docker | the runtime image builds and refuses to start on placeholder secrets or unprotected operator surfaces |
+| `docker-runtime` | the image, Postgres, Redis | migrations run from the image; API and worker start in production mode; readiness, operator-surface auth and a registration work; `SIGTERM` stops both without a kill |
+
+The image is not run against the integration suite: that would re-test the same code
+through a slower path. The `docker-runtime` job covers what only the image can get wrong —
+the build output, the runtime dependencies, configuration and signals.
+
+**This workflow has not yet been run on GitHub Actions.** Review found and fixed two defects
+in it that would have made the `docker` job fail on every run and let the secrets check pass
+when `git` failed; see the remediation report.
+
 ---
 
 ## Deployment
