@@ -176,6 +176,12 @@ describe('environment validation', () => {
       ).toThrow(/development placeholder/);
     });
 
+    it('refuses the secrets written in the CI workflow', () => {
+      expect(() =>
+        validateEnv({ ...production, JWT_SECRET: 'ci-access-secret-not-used-anywhere-real-000001' }),
+      ).toThrow(/development placeholder/);
+    });
+
     it('refuses a wildcard CORS origin', () => {
       expect(() => validateEnv({ ...production, CORS_ORIGINS: '*' })).toThrow(
         /explicit origins in production/,

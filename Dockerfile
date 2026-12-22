@@ -10,6 +10,10 @@
 FROM node:24-bookworm-slim AS deps
 WORKDIR /app
 
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends openssl \
+  && rm -rf /var/lib/apt/lists/*
+
 # Only the manifests, so this layer is cached until a dependency actually changes.
 COPY package.json package-lock.json ./
 RUN npm ci
