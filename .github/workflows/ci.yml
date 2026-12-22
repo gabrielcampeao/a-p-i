@@ -44,6 +44,14 @@ jobs:
         run: test -f dist/main.js && test -f dist/worker.js
 
       - name: Verify the OpenAPI document can be generated
+        # Nothing connects here, but loading the application validates its configuration.
+        env:
+          NODE_ENV: test
+          DATABASE_URL: postgresql://unused:unused@localhost:5432/unused
+          REDIS_URL: redis://localhost:6379
+          JWT_SECRET: ci-access-secret-not-used-anywhere-real-000001
+          JWT_REFRESH_SECRET: ci-refresh-secret-not-used-anywhere-real-000002
+          WEBHOOK_SIGNING_SECRET: ci-webhook-secret-not-used-anywhere-real-000003
         run: npm run openapi:export
 
   test:
