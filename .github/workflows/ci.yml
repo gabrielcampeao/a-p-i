@@ -44,7 +44,6 @@ jobs:
         run: test -f dist/main.js && test -f dist/worker.js
 
       - name: Verify the OpenAPI document can be generated
-        # Nothing connects here, but loading the application validates its configuration.
         env:
           NODE_ENV: test
           DATABASE_URL: postgresql://unused:unused@localhost:5432/unused
@@ -216,9 +215,9 @@ jobs:
             -e DATABASE_URL=postgresql://u:p@db.internal:5432/db \
             -e REDIS_URL=redis://redis.internal:6379 \
             -e CORS_ORIGINS=https://app.example.com \
-            -e JWT_SECRET=Q1hK3mZp8vRt6wYs2bNc9fJd5gLq7aUe0iOz4xTv \
-            -e JWT_REFRESH_SECRET=Zt7yWq2nRb5vKc8mJf3dLp6sXa9gHe1uOi4zTx0V \
-            -e WEBHOOK_SIGNING_SECRET=Mk4pTz9sVb2nQc7yJd5wLr8fGa3hXe6uOi1zRt0B \
+            -e JWT_SECRET="$(openssl rand -hex 32)" \
+            -e JWT_REFRESH_SECRET="$(openssl rand -hex 32)" \
+            -e WEBHOOK_SIGNING_SECRET="$(openssl rand -hex 32)" \
             sentinelops:ci node dist/main.js 2>&1 | tee /tmp/boot-surfaces.log; then
             echo "Expected the application to refuse unprotected /metrics and /docs"
             exit 1
@@ -282,9 +281,9 @@ jobs:
         run: |
           common=(--network host -e NODE_ENV=production -e DATABASE_URL -e REDIS_URL
             -e METRICS_TOKEN -e DOCS_TOKEN -e CORS_ORIGINS=https://app.example.com
-            -e JWT_SECRET=Q1hK3mZp8vRt6wYs2bNc9fJd5gLq7aUe0iOz4xTv
-            -e JWT_REFRESH_SECRET=Zt7yWq2nRb5vKc8mJf3dLp6sXa9gHe1uOi4zTx0V
-            -e WEBHOOK_SIGNING_SECRET=Mk4pTz9sVb2nQc7yJd5wLr8fGa3hXe6uOi1zRt0B)
+            -e JWT_SECRET="$(openssl rand -hex 32)"
+            -e JWT_REFRESH_SECRET="$(openssl rand -hex 32)"
+            -e WEBHOOK_SIGNING_SECRET="$(openssl rand -hex 32)")
           docker run -d --name api "${common[@]}" -e APP_ROLE=api -e PORT=3000 sentinelops:ci
           docker run -d --name worker "${common[@]}" -e APP_ROLE=worker sentinelops:ci
 

@@ -193,7 +193,7 @@ export const envSchema = z
       ),
     ];
     for (const [name, value] of placeholders) {
-      if (value && /dev-only|change-?me|placeholder|example/i.test(value)) {
+      if (value && /dev-only|not-used|change-?me|placeholder|example/i.test(value)) {
         reject(name, `${name} still contains a development placeholder`);
       } else if (value && new Set(value).size < MIN_DISTINCT_SECRET_CHARACTERS) {
         // Length alone accepted forty copies of one character. This is not an entropy
