@@ -10,9 +10,6 @@
 FROM node:24-bookworm-slim AS deps
 WORKDIR /app
 
-# Prisma picks its engine at install time from the OpenSSL it finds. Without this it
-# downloads the 1.1 build, and the runtime image then tries to fetch another one as a user
-# that cannot write to node_modules.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends openssl \
   && rm -rf /var/lib/apt/lists/*
